@@ -1,5 +1,25 @@
+# Rust
 /target
+**/*.rs.bk
 Cargo.lock
+
+# Node / pnpm / napi-rs
 node_modules/
+.pnpm-store/
+**/dist/
+**/build/
 *.node
+*.tsbuildinfo
+
+# Logs & temp
+*.log
 .DS_Store
+Thumbs.db
+.env
+.env.local
+.env.*.local
+
+# Editor / IDE
+.idea/
+*.swp
+*.swo

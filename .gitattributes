@@ -1,0 +1,4 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+js/packages/*/src/gen/**/*.ts text eol=lf whitespace=-blank-at-eof
+*.node binary

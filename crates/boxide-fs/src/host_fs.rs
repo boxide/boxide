@@ -55,17 +55,11 @@ impl HostFs {
 
   /// Create a `HostFs` whose `root` is validated against an existing
   /// `RootConfinement` policy (for multi-root servers).
-  pub fn with_confinement(
-    confinement: RootConfinement,
-    root: impl AsRef<Path>,
-    read_only: bool,
-  ) -> Result<Self, HostFsError> {
+  pub fn with_confinement(confinement: RootConfinement, root: impl AsRef<Path>, read_only: bool) -> Result<Self, HostFsError> {
     let canonical_root = confinement.resolve(root.as_ref())?;
-    let capabilities = FsCapabilities::probe(Some(&canonical_root)).map_err(|source| {
-      HostFsError::CapabilityProbe {
-        path: canonical_root.clone(),
-        source,
-      }
+    let capabilities = FsCapabilities::probe(Some(&canonical_root)).map_err(|source| HostFsError::CapabilityProbe {
+      path: canonical_root.clone(),
+      source,
     })?;
 
     // TODO(boxide-fs): migrate platform backends from needy/crates/core-executor/src/fs/{linux,unix,windows}.rs

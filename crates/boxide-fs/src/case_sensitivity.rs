@@ -22,10 +22,7 @@ use std::path::Path;
 pub fn probe_case_sensitivity(dir: &Path) -> io::Result<bool> {
   let dir_meta = fs::metadata(dir)?;
   if !dir_meta.is_dir() {
-    return Err(io::Error::new(
-      io::ErrorKind::NotADirectory,
-      format!("{} is not a directory", dir.display()),
-    ));
+    return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a directory", dir.display())));
   }
 
   // 1. Prefer probing an existing entry inside `dir` so mount boundaries are
@@ -95,23 +92,13 @@ fn compare_original_and_toggled(orig: &Path, toggled: &Path) -> io::Result<Optio
 }
 
 #[cfg(unix)]
-fn same_file_identity(
-  a: &fs::Metadata,
-  b: &fs::Metadata,
-  _path_a: &Path,
-  _path_b: &Path,
-) -> bool {
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata, _path_a: &Path, _path_b: &Path) -> bool {
   use std::os::unix::fs::MetadataExt;
   a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 #[cfg(not(unix))]
-fn same_file_identity(
-  _a: &fs::Metadata,
-  _b: &fs::Metadata,
-  path_a: &Path,
-  path_b: &Path,
-) -> bool {
+fn same_file_identity(_a: &fs::Metadata, _b: &fs::Metadata, path_a: &Path, path_b: &Path) -> bool {
   // On non-Unix platforms (e.g. Windows), canonicalize resolves both names to
   // the same on-disk casing when they refer to the same entry.
   match (fs::canonicalize(path_a), fs::canonicalize(path_b)) {

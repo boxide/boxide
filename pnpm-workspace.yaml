@@ -1,0 +1,25 @@
+allowBuilds:
+  '@bufbuild/buf': true
+  esbuild: true
+
+shellEmulator: true
+
+trustPolicy: no-downgrade
+
+packages:
+  - 'js/packages/*'
+
+catalog:
+  '@bufbuild/buf': 1.72.0
+  '@bufbuild/protobuf': 2.13.0
+  '@bufbuild/protoc-gen-es': 2.13.0
+  '@napi-rs/cli': ^3.8.6
+  '@types/node': ^24.0.0
+  oxlint: ^1.78.0
+  tsdown: ^0.22.3
+  typescript: ^5.9.3
+
+catalogs:
+  vitest:
+    '@vitest/coverage-v8': ^4.1.9
+    vitest: ^4.1.9

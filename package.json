@@ -1,0 +1,24 @@
+{
+  "name": "@boxide-js/root",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "build": "pnpm --filter \"./js/packages/*\" --if-present build",
+    "generate:proto": "cd proto && buf generate --template buf.gen.yaml",
+    "lint": "oxlint .",
+    "lint:fix": "oxlint --fix .",
+    "test:run": "pnpm --filter \"./js/packages/*\" --if-present test:run",
+    "typecheck": "pnpm --filter \"./js/packages/*\" --if-present typecheck"
+  },
+  "devDependencies": {
+    "@bufbuild/buf": "catalog:",
+    "@napi-rs/cli": "catalog:",
+    "@types/node": "catalog:",
+    "oxlint": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:vitest"
+  }
+}

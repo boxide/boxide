@@ -53,18 +53,14 @@ pub fn fs_capabilities(dir: Option<String>) -> Result<JsFsCapabilities> {
 /// case-sensitive.
 #[napi]
 pub fn is_path_case_sensitive(dir: String) -> Result<bool> {
-  probe_case_sensitivity(Path::new(&dir))
-    .map_err(|err| napi::Error::from_reason(format!("case-sensitivity probe failed: {err}")))
+  probe_case_sensitivity(Path::new(&dir)).map_err(|err| napi::Error::from_reason(format!("case-sensitivity probe failed: {err}")))
 }
 
 /// Resolve `requested` against `allowedRoots`, canonicalizing symlinks and
 /// rejecting any path that escapes the allowed roots.
 #[napi]
 pub fn resolve_root(allowed_roots: Vec<String>, requested: String) -> Result<String> {
-  let confinement = RootConfinement::new(&allowed_roots)
-    .map_err(|err| napi::Error::from_reason(err.to_string()))?;
-  let resolved = confinement
-    .resolve(Path::new(&requested))
-    .map_err(|err| napi::Error::from_reason(err.to_string()))?;
+  let confinement = RootConfinement::new(&allowed_roots).map_err(|err| napi::Error::from_reason(err.to_string()))?;
+  let resolved = confinement.resolve(Path::new(&requested)).map_err(|err| napi::Error::from_reason(err.to_string()))?;
   Ok(resolved.to_string_lossy().into_owned())
 }

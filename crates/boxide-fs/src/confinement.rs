@@ -99,8 +99,7 @@ impl RootConfinement {
     if let Ok(meta) = fs::symlink_metadata(requested)
       && meta.file_type().is_symlink()
     {
-      let target = fs::read_link(requested)
-        .map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
+      let target = fs::read_link(requested).map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
       return Err(ConfinementError::EscapesRoot {
         requested: requested.to_path_buf(),
         resolved: target,
@@ -128,8 +127,7 @@ impl RootConfinement {
           if let Ok(meta) = fs::symlink_metadata(&cursor)
             && meta.file_type().is_symlink()
           {
-            let target = fs::read_link(&cursor)
-              .map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
+            let target = fs::read_link(&cursor).map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
             return Err(ConfinementError::EscapesRoot {
               requested: requested.to_path_buf(),
               resolved: target,
@@ -168,11 +166,7 @@ impl RootConfinement {
     }
   }
 
-  fn check_contained(
-    &self,
-    requested: &Path,
-    resolved: PathBuf,
-  ) -> Result<PathBuf, ConfinementError> {
+  fn check_contained(&self, requested: &Path, resolved: PathBuf) -> Result<PathBuf, ConfinementError> {
     if self.roots.iter().any(|root| resolved.starts_with(root)) {
       Ok(resolved)
     } else {
@@ -201,10 +195,7 @@ mod tests {
     let canonical_root = fs::canonicalize(dir.path()).unwrap();
 
     assert_eq!(confinement.resolve(dir.path()).unwrap(), canonical_root);
-    assert_eq!(
-      confinement.resolve(&file).unwrap(),
-      fs::canonicalize(&file).unwrap()
-    );
+    assert_eq!(confinement.resolve(&file).unwrap(), fs::canonicalize(&file).unwrap());
   }
 
   #[test]
@@ -277,9 +268,6 @@ mod tests {
     fs::write(&file_b, b"ok").unwrap();
 
     let confinement = RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
-    assert_eq!(
-      confinement.resolve(&file_b).unwrap(),
-      fs::canonicalize(&file_b).unwrap()
-    );
+    assert_eq!(confinement.resolve(&file_b).unwrap(), fs::canonicalize(&file_b).unwrap());
   }
 }

@@ -1,0 +1,28 @@
+version: "0.2"
+ignorePaths:
+  - target
+  - node_modules
+  - "**/dist/**"
+dictionaryDefinitions: []
+dictionaries: []
+words:
+  - boxide
+  - bufbuild
+  - clippy
+  - cdylib
+  - dylib
+  - msvc
+  - musl
+  - napi
+  - oxlint
+  - pnpm
+  - prost
+  - protoc
+  - rbep
+  - rustc
+  - rustfmt
+  - thiserror
+  - tsdown
+  - vitest
+ignoreWords: []
+import: []

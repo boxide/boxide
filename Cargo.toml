@@ -1,16 +1,23 @@
 [workspace]
-resolver = "2"
 members = [
   "crates/boxide-proto",
   "crates/boxide-fs",
   "crates/boxide-napi",
 ]
+resolver = "2"
 
 [workspace.package]
-edition = "2024"
-license = "Apache-2.0 OR MIT"
-repository = "https://github.com/boxide/boxide"
 version = "0.1.0"
+authors = ["Boxide Contributors"]
+edition = "2024"
+rust-version = "1.88"
+description = "Boxide execution protocol (RBEP v1) and native cross-platform host filesystem engine"
+documentation = "https://github.com/boxide/boxide"
+readme = "README.md"
+homepage = "https://github.com/boxide/boxide"
+repository = "https://github.com/boxide/boxide"
+license = "Apache-2.0"
+publish = false
 
 [workspace.dependencies]
 boxide-fs = { path = "crates/boxide-fs" }
