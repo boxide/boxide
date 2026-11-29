@@ -11,7 +11,7 @@ export interface NativeFsCapabilities {
 }
 
 export interface NativeBoxideAddon {
-  fsCapabilities: (dir: string) => NativeFsCapabilities;
+  fsCapabilities: (dir?: string | null) => NativeFsCapabilities;
   isPathCaseSensitive: (dir: string) => boolean;
   resolveRoot: (allowedRoots: string[], requested: string) => string;
 }
@@ -32,12 +32,17 @@ export async function loadNativeAddon(): Promise<NativeBoxideAddon> {
     'win32-x64': ['boxide-js-win32-x64-msvc'],
   };
   const packages = candidates[key] ?? [];
+  const errors: string[] = [];
   for (const pkg of packages) {
     try {
       return (await import(pkg)) as NativeBoxideAddon;
-    } catch {
-      // try next candidate
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${pkg}: ${msg}`);
     }
   }
-  throw new Error(`No prebuilt boxide-js native addon available for ${key}`);
+  throw new Error(
+    `No prebuilt boxide-js native addon loaded for ${key}` +
+      (errors.length > 0 ? ` (${errors.join('; ')})` : ''),
+  );
 }

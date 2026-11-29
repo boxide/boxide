@@ -84,32 +84,11 @@ impl RootConfinement {
   ///
   /// - If `requested` exists on disk, `fs::canonicalize` resolves every symlink
   ///   in the chain before checking containment.
-  /// - If `requested` does not exist yet (or is a dangling symlink), we check
-  ///   whether `requested` is a dangling symlink (rejected as an escape/invalid
-  ///   target unless its target resolves within roots) and otherwise walk up to
-  ///   the deepest existing ancestor, canonicalize it, reject any remaining
-  ///   `..` / root / prefix components, and verify containment.
+  /// - Otherwise, we walk up from `requested` until we reach the deepest
+  ///   existing ancestor, rejecting any dangling symlink or `..` (`ParentDir`)
+  ///   component encountered in the non-existent tail, then canonicalize the
+  ///   ancestor, re-attach the normal tail segments, and verify containment.
   pub fn resolve(&self, requested: &Path) -> Result<PathBuf, ConfinementError> {
-    if let Ok(canonical) = fs::canonicalize(requested) {
-      return self.check_contained(requested, canonical);
-    }
-
-    // If the leaf itself is a dangling symlink, reject it rather than treating
-    // it as a missing normal path; a dangling symlink can point outside root.
-    if let Ok(meta) = fs::symlink_metadata(requested)
-      && meta.file_type().is_symlink()
-    {
-      let target = fs::read_link(requested).map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
-      return Err(ConfinementError::EscapesRoot {
-        requested: requested.to_path_buf(),
-        resolved: target,
-      });
-    }
-
-    // Walk up until we find the deepest existing ancestor, collecting trailing
-    // normal path components. Any `..` in the non-existent tail is normalized
-    // only after checking it does not climb above the canonical ancestor, or
-    // rejected if it escapes.
     let mut tail: Vec<OsString> = Vec::new();
     let mut cursor = requested.to_path_buf();
 
@@ -123,7 +102,8 @@ impl RootConfinement {
           return self.check_contained(requested, resolved);
         }
         Err(_) => {
-          // If an intermediate component is a dangling symlink, reject.
+          // Reject any dangling symlink (at the leaf or an intermediate segment)
+          // because its target may point outside the allowed roots.
           if let Ok(meta) = fs::symlink_metadata(&cursor)
             && meta.file_type().is_symlink()
           {
@@ -134,24 +114,23 @@ impl RootConfinement {
             });
           }
 
-          let Some(file_name) = cursor.file_name() else {
-            return Err(ConfinementError::ResolveFailed(
-              requested.to_path_buf(),
-              std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor found"),
-            ));
-          };
-
-          // Reject `..` in the non-existent tail: normalize lexical components
-          // by checking the last component explicitly.
-          let last = cursor.components().next_back();
-          match last {
-            Some(Component::Normal(_)) => tail.push(file_name.to_os_string()),
+          // Inspect the trailing path component before popping so `..` in a
+          // non-existent tail is explicitly rejected as an escape rather than
+          // failing `file_name()`.
+          match cursor.components().next_back() {
+            Some(Component::Normal(name)) => tail.push(name.to_os_string()),
             Some(Component::CurDir) => {}
-            _ => {
+            Some(Component::ParentDir) => {
               return Err(ConfinementError::EscapesRoot {
                 requested: requested.to_path_buf(),
                 resolved: cursor,
               });
+            }
+            Some(Component::RootDir | Component::Prefix(_)) | None => {
+              return Err(ConfinementError::ResolveFailed(
+                requested.to_path_buf(),
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor found"),
+              ));
             }
           }
 
@@ -219,6 +198,19 @@ mod tests {
 
     let confinement = RootConfinement::new([&root]).unwrap();
     let escape = root.join("..").join("secret.txt");
+
+    let err = confinement.resolve(&escape).unwrap_err();
+    assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+  }
+
+  #[test]
+  fn rejects_parent_traversal_after_nonexistent_segment() {
+    let outer = TempDir::new().unwrap();
+    let root = outer.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+
+    let confinement = RootConfinement::new([&root]).unwrap();
+    let escape = root.join("missing").join("..").join("secret.txt");
 
     let err = confinement.resolve(&escape).unwrap_err();
     assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
