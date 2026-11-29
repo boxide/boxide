@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/boxide-proto",
+  "crates/boxide-fs",
+  "crates/boxide-napi",
+]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/boxide/boxide"
+version = "0.1.0"
+
+[workspace.dependencies]
+boxide-fs = { path = "crates/boxide-fs" }
+boxide-proto = { path = "crates/boxide-proto" }
+napi = { version = "2", default-features = false, features = ["napi8"] }
+napi-build = "2"
+napi-derive = "2"
+prost = "0.14"
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+tempfile = "3"
+thiserror = "2"

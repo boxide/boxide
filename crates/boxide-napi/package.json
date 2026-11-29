@@ -1,0 +1,50 @@
+{
+  "name": "boxide-js",
+  "version": "0.1.0",
+  "description": "Native cross-platform host filesystem engine for RBEP v1 (powered by Rust + napi-rs)",
+  "license": "Apache-2.0 OR MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "napi": {
+    "name": "boxide-js",
+    "triples": {
+      "defaults": false,
+      "additional": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc"
+      ]
+    }
+  },
+  "optionalDependencies": {
+    "boxide-js-darwin-arm64": "0.1.0",
+    "boxide-js-darwin-x64": "0.1.0",
+    "boxide-js-linux-x64-gnu": "0.1.0",
+    "boxide-js-linux-arm64-gnu": "0.1.0",
+    "boxide-js-linux-x64-musl": "0.1.0",
+    "boxide-js-linux-arm64-musl": "0.1.0",
+    "boxide-js-win32-x64-msvc": "0.1.0",
+    "boxide-js-win32-arm64-msvc": "0.1.0"
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform",
+    "artifacts": "napi artifacts",
+    "prepublishOnly": "napi prepublish -t npm"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4"
+  },
+  "engines": {
+    "node": ">= 18"
+  }
+}
