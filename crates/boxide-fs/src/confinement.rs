@@ -213,7 +213,7 @@ mod tests {
     fs::create_dir_all(&root).unwrap();
 
     let confinement = RootConfinement::new([&root]).unwrap();
-    let escape = root.join("missing").join("..").join("secret.txt");
+    let escape = root.join("missing").join("..").join("..").join("secret.txt");
 
     let err = confinement.resolve(&escape).unwrap_err();
     assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
