@@ -9,6 +9,7 @@
     "generate:proto": "cd proto && buf generate --template buf.gen.yaml",
     "lint": "oxlint .",
     "lint:fix": "oxlint --fix .",
+    "test:js": "pnpm --filter \"./js/packages/*\" --if-present test",
     "test:run": "pnpm --filter \"./js/packages/*\" --if-present test:run",
     "typecheck": "pnpm --filter \"./js/packages/*\" --if-present typecheck"
   },

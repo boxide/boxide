@@ -101,6 +101,9 @@ impl RootConfinement {
           }
           return self.check_contained(requested, resolved);
         }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+          return Err(ConfinementError::ResolveFailed(requested.to_path_buf(), err));
+        }
         Err(_) => {
           // Reject any dangling symlink (at the leaf or an intermediate segment)
           // because its target may point outside the allowed roots.

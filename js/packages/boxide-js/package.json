@@ -1,7 +1,7 @@
 {
   "name": "boxide-js",
   "version": "0.1.0",
-  "description": "Native cross-platform host filesystem engine and RBEP v1 bindings (powered by Rust + napi-rs)",
+  "description": "RBEP v1 TypeScript SDK and optional native cross-platform host filesystem bindings",
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
@@ -31,27 +31,22 @@
       ]
     }
   },
-  "optionalDependencies": {
-    "boxide-js-darwin-arm64": "0.1.0",
-    "boxide-js-darwin-x64": "0.1.0",
-    "boxide-js-linux-x64-gnu": "0.1.0",
-    "boxide-js-linux-arm64-gnu": "0.1.0",
-    "boxide-js-linux-x64-musl": "0.1.0",
-    "boxide-js-linux-arm64-musl": "0.1.0",
-    "boxide-js-win32-x64-msvc": "0.1.0",
-    "boxide-js-win32-arm64-msvc": "0.1.0"
-  },
   "scripts": {
     "build": "tsdown",
     "build:native": "napi build --platform --release --manifest-path ../../../crates/boxide-napi/Cargo.toml",
     "build:native:debug": "napi build --platform --manifest-path ../../../crates/boxide-napi/Cargo.toml",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "catalog:"
   },
   "devDependencies": {
     "@napi-rs/cli": "catalog:",
     "@types/node": "catalog:",
     "tsdown": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "catalog:vitest"
   },
   "engines": {
     "node": ">= 18"
