@@ -8,6 +8,14 @@ export * from './generated/rbep/v1/exec_pb';
 export * from './generated/rbep/v1/fs_pb';
 export * from './generated/rbep/v1/session_pb';
 export {
+  type ExecExitStatus,
+  type ExecOptions,
+  type ExecProcess,
+  type ExecStartedInfo,
+  type PtyOptions,
+  type PtySession,
+} from './process';
+export {
   creditedBytes,
   type FrameBody,
   initialSessionCredit,

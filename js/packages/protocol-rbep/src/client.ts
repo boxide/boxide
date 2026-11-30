@@ -8,6 +8,14 @@ import {
 } from './generated/rbep/v1/exec_pb';
 import { type Frame, FrameSchema, StatusCode, type Welcome } from './generated/rbep/v1/session_pb';
 import {
+  createExecProcess,
+  createPtySession,
+  type ExecOptions,
+  type ExecProcess,
+  type PtyOptions,
+  type PtySession,
+} from './process';
+import {
   type BaseStream,
   initialSessionCredit,
   initialStreamCredit,
@@ -213,6 +221,22 @@ export class ClientSession extends SessionCore<ClientStream> {
       sendStdinEof: () => enqueueStdin(() => sendExec({ case: 'stdinEof', value: true })),
       signal: (name) => sendExec({ case: 'signal', value: name }),
     };
+  }
+
+  /**
+   * Opens a piped remote process with Web Streams `stdin`/`stdout`/`stderr`
+   * and pull-based RBEP credit backpressure.
+   */
+  exec(argv: string[], options?: ExecOptions): ExecProcess {
+    return createExecProcess(this, argv, options);
+  }
+
+  /**
+   * Opens an interactive remote PTY session with Web Streams `input`/`output`,
+   * `resize`, and pull-based RBEP credit backpressure.
+   */
+  pty(argv: string[] = [], options?: PtyOptions): PtySession {
+    return createPtySession(this, argv, options);
   }
 
   close(code = StatusCode.OK, message = '') {

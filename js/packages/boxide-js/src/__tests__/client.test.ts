@@ -205,6 +205,67 @@ describe('ClientSession and hardening', () => {
     }
   });
 
+  it('supports interactive programmatic stdio via client.exec() Web Streams', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'rbep-exec-proc-'));
+    try {
+      const { clientSession } = createPair(tmp);
+      await clientSession.connect();
+
+      const script = [
+        'process.stdout.write("READY\\n");',
+        'process.stdin.setEncoding("utf8");',
+        'let buf = "";',
+        'process.stdin.on("data", (d) => {',
+        '  buf += d;',
+        '  if (buf.includes("\\n")) {',
+        '    const line = buf.trim();',
+        '    process.stdout.write("ECHO:" + line + "\\n");',
+        '    process.stderr.write("ERR:" + line + "\\n");',
+        '    process.exit(0);',
+        '  }',
+        '});',
+      ].join(' ');
+
+      const proc = clientSession.exec([process.execPath, '-e', script], { cwd: tmp });
+      const info = await proc.started;
+      expect(info.pid).toBeGreaterThan(0n);
+
+      const decoder = new TextDecoder();
+      const stdoutReader = proc.stdout.getReader();
+      let seen = '';
+      while (!seen.includes('READY\n')) {
+        const { done, value } = await stdoutReader.read();
+        if (done) break;
+        seen += decoder.decode(value, { stream: true });
+      }
+      expect(seen).toContain('READY\n');
+
+      await proc.write('confirm-yes\n');
+
+      while (true) {
+        const { done, value } = await stdoutReader.read();
+        if (done) break;
+        seen += decoder.decode(value, { stream: true });
+      }
+
+      let stderrText = '';
+      const stderrReader = proc.stderr.getReader();
+      while (true) {
+        const { done, value } = await stderrReader.read();
+        if (done) break;
+        stderrText += decoder.decode(value, { stream: true });
+      }
+
+      const status = await proc.exited;
+      expect(status).toEqual({ code: 0 });
+      expect(seen).toContain('ECHO:confirm-yes\n');
+      expect(stderrText).toBe('ERR:confirm-yes\n');
+      clientSession.close(StatusCode.OK, 'done');
+    } finally {
+      rmSync(tmp, { force: true, recursive: true });
+    }
+  });
+
   it('maps POSIX signal names to conventional exit codes', () => {
     expect(signalToExitCode('HUP')).toBe(129);
     expect(signalToExitCode('INT')).toBe(130);
