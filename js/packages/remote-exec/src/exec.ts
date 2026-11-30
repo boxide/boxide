@@ -3,11 +3,17 @@ import { constants as fsConstants, promises as fsp } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 
+import {
+  type ExecInput,
+  ExecOutputSchema,
+  type ExecStart,
+  type Frame,
+  Refusal,
+  StatusCode,
+  type StreamContext,
+  type StreamHandler,
+} from '@boxide/protocol-rbep';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
-
-import { type ExecInput, ExecOutputSchema, type ExecStart } from './generated/rbep/v1/exec_pb';
-import { type Frame, StatusCode } from './generated/rbep/v1/session_pb';
-import { Refusal, type StreamContext, type StreamHandler } from './session';
 
 const IS_WINDOWS = process.platform === 'win32';
 

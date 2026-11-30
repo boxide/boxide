@@ -17,19 +17,20 @@ export interface NativeBoxideAddon {
 }
 
 /**
- * Loads the platform-specific `boxide-js` napi-rs native addon (`boxide-js-<target>`).
- * Callers that support a pure-JS fallback can catch the thrown error when no
- * prebuilt binary is installed for the current platform.
+ * Loads the platform-specific `@boxide/remote-fs` napi-rs native addon
+ * (`@boxide/remote-fs-<target>`). Callers that support a pure-JS fallback can
+ * catch the thrown error when no prebuilt binary is installed for the current
+ * platform.
  */
 export async function loadNativeAddon(): Promise<NativeBoxideAddon> {
   const key = `${process.platform}-${process.arch}`;
   const candidates: Record<string, string[]> = {
-    'darwin-arm64': ['boxide-js-darwin-arm64'],
-    'darwin-x64': ['boxide-js-darwin-x64'],
-    'linux-arm64': ['boxide-js-linux-arm64-gnu', 'boxide-js-linux-arm64-musl'],
-    'linux-x64': ['boxide-js-linux-x64-gnu', 'boxide-js-linux-x64-musl'],
-    'win32-arm64': ['boxide-js-win32-arm64-msvc'],
-    'win32-x64': ['boxide-js-win32-x64-msvc'],
+    'darwin-arm64': ['@boxide/remote-fs-darwin-arm64'],
+    'darwin-x64': ['@boxide/remote-fs-darwin-x64'],
+    'linux-arm64': ['@boxide/remote-fs-linux-arm64-gnu', '@boxide/remote-fs-linux-arm64-musl'],
+    'linux-x64': ['@boxide/remote-fs-linux-x64-gnu', '@boxide/remote-fs-linux-x64-musl'],
+    'win32-arm64': ['@boxide/remote-fs-win32-arm64-msvc'],
+    'win32-x64': ['@boxide/remote-fs-win32-x64-msvc'],
   };
   const packages = candidates[key] ?? [];
   const errors: string[] = [];
@@ -42,7 +43,7 @@ export async function loadNativeAddon(): Promise<NativeBoxideAddon> {
     }
   }
   throw new Error(
-    `No prebuilt boxide-js native addon loaded for ${key}` +
+    `No prebuilt @boxide/remote-fs native addon loaded for ${key}` +
       (errors.length > 0 ? ` (${errors.join('; ')})` : ''),
   );
 }

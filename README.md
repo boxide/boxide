@@ -16,7 +16,10 @@ boxide/
 │   └── boxide-napi/           # Native N-API addon (`cdylib`)
 ├── js/
 │   └── packages/
-│       └── boxide-js/         # `boxide-js` npm package
+│       ├── protocol-rbep/     # `@boxide/protocol-rbep` — runtime-agnostic RBEP v1 protocol & wire types
+│       ├── remote-exec/       # `@boxide/remote-exec` — host process & PTY execution runtime
+│       ├── remote-fs/         # `@boxide/remote-fs` — host filesystem server & native addon loader
+│       └── boxide-js/         # `boxide-js` — umbrella package combining protocol, exec, and fs
 └── docs/
 ```
 

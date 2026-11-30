@@ -3,10 +3,8 @@ import { type BigIntStats, constants, promises as fsp, realpathSync } from 'node
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 
-import { create, type MessageInitShape } from '@bufbuild/protobuf';
-
-import { Errno, errnoOf, FsFailure } from './errno';
 import {
+  type Frame,
   type FsAttr,
   FsAttrSchema,
   type FsDirEntry,
@@ -16,9 +14,14 @@ import {
   type FsMount,
   type FsRequest,
   FsResponseSchema,
-} from './generated/rbep/v1/fs_pb';
-import { type Frame, StatusCode } from './generated/rbep/v1/session_pb';
-import { Refusal, type StreamContext, type StreamHandler } from './session';
+  Refusal,
+  StatusCode,
+  type StreamContext,
+  type StreamHandler,
+} from '@boxide/protocol-rbep';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
+
+import { Errno, errnoOf, FsFailure } from './errno';
 
 type Response = MessageInitShape<typeof FsResponseSchema>['body'];
 
@@ -78,7 +81,7 @@ export const createRootResolver = (
  * Probes whether `dir` resides on a case-sensitive filesystem without mutating
  * the directory (safe on read-only mounts).
  */
-const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Promise<boolean> => {
+export const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Promise<boolean> => {
   if (IS_WINDOWS) return false;
   const base = path.basename(dir);
   const flipped = [...base]

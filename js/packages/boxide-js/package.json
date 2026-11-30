@@ -1,9 +1,12 @@
 {
   "name": "boxide-js",
   "version": "0.1.0",
-  "description": "RBEP v1 TypeScript SDK and optional native cross-platform host filesystem bindings",
+  "description": "RBEP v1 TypeScript SDK combining protocol, remote exec, and remote fs packages",
   "type": "module",
   "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
@@ -15,34 +18,18 @@
   "files": [
     "dist"
   ],
-  "napi": {
-    "name": "boxide-js",
-    "triples": {
-      "defaults": false,
-      "additional": [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "x86_64-unknown-linux-gnu",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-unknown-linux-musl",
-        "aarch64-unknown-linux-musl",
-        "x86_64-pc-windows-msvc",
-        "aarch64-pc-windows-msvc"
-      ]
-    }
-  },
   "scripts": {
     "build": "tsdown",
-    "build:native": "napi build --platform --release --manifest-path ../../../crates/boxide-napi/Cargo.toml",
-    "build:native:debug": "napi build --platform --manifest-path ../../../crates/boxide-napi/Cargo.toml",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@bufbuild/protobuf": "catalog:"
+    "@boxide/protocol-rbep": "workspace:*",
+    "@boxide/remote-exec": "workspace:*",
+    "@boxide/remote-fs": "workspace:*"
   },
   "devDependencies": {
-    "@napi-rs/cli": "catalog:",
+    "@bufbuild/protobuf": "catalog:",
     "@types/node": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",

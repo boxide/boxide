@@ -1,7 +1,6 @@
-import { execCapabilities, ExecHost, type ExecHostOptions } from './exec';
-import { fsCapabilities, FsHost, type FsHostOptions } from './fs';
-import { StatusCode } from './generated/rbep/v1/session_pb';
-import { Refusal, ServerSession } from './session';
+import { Refusal, ServerSession, StatusCode } from '@boxide/protocol-rbep';
+import { execCapabilities, ExecHost, type ExecHostOptions } from '@boxide/remote-exec';
+import { fsCapabilities, FsHost, type FsHostOptions } from '@boxide/remote-fs';
 
 export interface ExecutorServerOptions {
   checkToken: (token: Uint8Array) => boolean;

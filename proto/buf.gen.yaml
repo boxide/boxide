@@ -1,7 +1,7 @@
 version: v2
 plugins:
   - local: protoc-gen-es
-    out: ../js/packages/boxide-js/src/gen
+    out: ../js/packages/protocol-rbep/src/generated
     opt:
       - target=ts
       - import_extension=none

@@ -4,11 +4,7 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { Errno } from '../errno';
-import type { PtyModule } from '../exec';
-import { FsFileType } from '../generated/rbep/v1/fs_pb';
-import { StatusCode } from '../generated/rbep/v1/session_pb';
-import { ExecutorServer } from '../server';
+import { Errno, ExecutorServer, FsFileType, type PtyModule, StatusCode } from '../index';
 import { TestClient } from './client';
 
 const IS_WINDOWS = process.platform === 'win32';

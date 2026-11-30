@@ -83,7 +83,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
   private flushScheduled = false;
   private readonly pendingCredit = new Map<number, number>();
   private missedPongs = 0;
-  private pinger?: NodeJS.Timeout;
+  private pinger?: ReturnType<typeof setInterval>;
 
   constructor(protected readonly coreOptions: SessionCoreOptions) {
     this.decoder = new FrameDecoder(() => this.ownFrameLimit);
@@ -111,7 +111,8 @@ export abstract class SessionCore<TStream extends BaseStream> {
 
   protected startPinger() {
     this.pinger = setInterval(() => this.ping(), PING_INTERVAL_MS);
-    this.pinger.unref?.();
+    const timer = this.pinger as { unref?: () => void } | undefined;
+    timer?.unref?.();
   }
 
   protected receive(decode: () => Frame[]) {
@@ -288,7 +289,14 @@ export abstract class SessionCore<TStream extends BaseStream> {
   protected scheduleFlush() {
     if (this.flushScheduled) return;
     this.flushScheduled = true;
-    setImmediate(() => this.flush());
+    const scheduleImmediate = (
+      globalThis as { setImmediate?: (callback: () => void) => unknown }
+    ).setImmediate;
+    if (typeof scheduleImmediate === 'function') {
+      scheduleImmediate(() => this.flush());
+    } else {
+      queueMicrotask(() => this.flush());
+    }
   }
 
   protected flush() {

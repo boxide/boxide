@@ -218,6 +218,69 @@ importers:
 
   js/packages/boxide-js:
     dependencies:
+      '@boxide/protocol-rbep':
+        specifier: workspace:*
+        version: link:../protocol-rbep
+      '@boxide/remote-exec':
+        specifier: workspace:*
+        version: link:../remote-exec
+      '@boxide/remote-fs':
+        specifier: workspace:*
+        version: link:../remote-fs
+    devDependencies:
+      '@bufbuild/protobuf':
+        specifier: 'catalog:'
+        version: 2.13.0
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.4
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.22.14(typescript@5.9.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+      vitest:
+        specifier: catalog:vitest
+        version: 4.1.12(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4))
+
+  js/packages/protocol-rbep:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: 'catalog:'
+        version: 2.13.0
+    devDependencies:
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.22.14(typescript@5.9.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+
+  js/packages/remote-exec:
+    dependencies:
+      '@boxide/protocol-rbep':
+        specifier: workspace:*
+        version: link:../protocol-rbep
+      '@bufbuild/protobuf':
+        specifier: 'catalog:'
+        version: 2.13.0
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.4
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.22.14(typescript@5.9.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+
+  js/packages/remote-fs:
+    dependencies:
+      '@boxide/protocol-rbep':
+        specifier: workspace:*
+        version: link:../protocol-rbep
       '@bufbuild/protobuf':
         specifier: 'catalog:'
         version: 2.13.0
@@ -234,9 +297,6 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 5.9.3
-      vitest:
-        specifier: catalog:vitest
-        version: 4.1.12(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4))
 
 packages:
 

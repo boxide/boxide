@@ -1,10 +1,18 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
-import { type FsRequest, FsRequestSchema, type FsResponse } from '../generated/rbep/v1/fs_pb';
-import { type Frame, FrameSchema, type Welcome } from '../generated/rbep/v1/session_pb';
-import type { ExecutorServer } from '../server';
-import { creditedBytes, type ServerSession } from '../session';
-import { encodeFrames, FrameDecoder } from '../wire';
+import {
+  creditedBytes,
+  encodeFrames,
+  type ExecutorServer,
+  type Frame,
+  FrameDecoder,
+  FrameSchema,
+  type FsRequest,
+  FsRequestSchema,
+  type FsResponse,
+  type ServerSession,
+  type Welcome,
+} from '../index';
 
 type Body = MessageInitShape<typeof FrameSchema>['body'];
 
