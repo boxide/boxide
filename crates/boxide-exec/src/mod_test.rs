@@ -674,3 +674,52 @@ async fn bounded_input_queue_applies_backpressure_until_drained() {
     .await
     .expect("send_input must resume once capacity is freed");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pipes_capture_stdout_and_stderr() {
+  let host = Host::new(Duration::from_secs(60));
+  let proc = host.spawn(spec(&["cmd", "/C", "echo hello-out& echo hello-err 1>&2"])).unwrap();
+  let (out, err, exit) = collect(&proc).await;
+  assert!(String::from_utf8_lossy(&out).contains("hello-out"), "stdout: {:?}", String::from_utf8_lossy(&out));
+  assert!(String::from_utf8_lossy(&err).contains("hello-err"), "stderr: {:?}", String::from_utf8_lossy(&err));
+  assert_eq!(
+    exit,
+    Exit {
+      code: Some(0),
+      signal: String::new(),
+    }
+  );
+  host.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_job_object_terminates_process_tree() {
+  let host = Host::new(Duration::from_secs(60));
+  // Spawns a child `ping.exe` under `cmd.exe`; terminating the JobObject must
+  // kill both promptly without waiting 30 seconds for `ping.exe`.
+  let proc = host.spawn(spec(&["cmd", "/C", "ping -n 30 127.0.0.1 >nul"])).unwrap();
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  proc.send(Input::Signal("SIGTERM".into()));
+  let exit = tokio::time::timeout(Duration::from_secs(5), proc.wait())
+    .await
+    .expect("JobObject termination must end the entire process tree promptly");
+  assert_eq!(exit.signal, "SIGTERM");
+  host.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_conpty_runs_and_exits() {
+  let host = Host::new(Duration::from_secs(60));
+  let mut tty = spec(&["cmd", "/C", "echo pty-ok"]);
+  tty.tty = Some((24, 80));
+  let proc = host.spawn(tty).unwrap();
+  let (out, _err, exit) = tokio::time::timeout(Duration::from_secs(10), collect(&proc))
+    .await
+    .expect("ConPTY process must exit cleanly");
+  assert!(String::from_utf8_lossy(&out).contains("pty-ok"), "pty out: {:?}", String::from_utf8_lossy(&out));
+  assert_eq!(exit.code, Some(0));
+  host.shutdown().await;
+}

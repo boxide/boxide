@@ -50,6 +50,8 @@ pub struct Proc {
   finished_at: OnceLock<Instant>,
   /// The first signal a client sent the process.
   signalled: OnceLock<String>,
+  /// Handle used to signal or terminate the process tree; cleared on exit.
+  signaler: Mutex<Option<platform::Signaler>>,
   /// Who may type and whose window size the terminal has.
   seats: Mutex<Seats>,
 }
@@ -273,6 +275,16 @@ pub(crate) struct Ends {
 
 impl Proc {
   pub(crate) fn new(spec: &Spec, pid: i64, tty: bool, term_fallback: Option<TermFallback>) -> (Arc<Self>, Ends) {
+    Self::with_signaler(spec, pid, tty, term_fallback, platform::Signaler::pid(pid))
+  }
+
+  pub(crate) fn with_signaler(
+    spec: &Spec,
+    pid: i64,
+    tty: bool,
+    term_fallback: Option<TermFallback>,
+    signaler: platform::Signaler,
+  ) -> (Arc<Self>, Ends) {
     let screen = spec.tty.filter(|_| tty).map(Screen::new);
     let (input, input_rx) = mpsc::channel(INPUT_QUEUE);
     let (exit_tx, exited) = watch::channel(None);
@@ -298,6 +310,7 @@ impl Proc {
       exited,
       finished_at: OnceLock::new(),
       signalled: OnceLock::new(),
+      signaler: Mutex::new(Some(signaler)),
       seats: Mutex::new(Seats {
         next: 0,
         clock: 0,
@@ -313,6 +326,12 @@ impl Proc {
     (proc, ends)
   }
 
+  fn signal_process(&self, name: &str) {
+    if let Some(signaler) = self.signaler.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+      signaler.signal(name);
+    }
+  }
+
   /// Sends stdin, end of input or a resize to the process without blocking,
   /// or delivers a signal to its process group immediately. Use
   /// [`Proc::send_input`] when streaming stdin so backpressure applies.
@@ -321,7 +340,7 @@ impl Proc {
       // The first signal is the one that ends the process where signals
       // terminate; see `ended`.
       self.signalled.get_or_init(|| name.clone());
-      platform::signal_group(self.pid, name);
+      self.signal_process(name);
       return;
     }
     match self.input.try_send(input) {
@@ -342,7 +361,7 @@ impl Proc {
   pub async fn send_input(&self, input: Input) {
     if let Input::Signal(name) = &input {
       self.signalled.get_or_init(|| name.clone());
-      platform::signal_group(self.pid, name);
+      self.signal_process(name);
       return;
     }
     if self.input.send(input).await.is_err() {
@@ -504,6 +523,7 @@ impl Proc {
   /// Publishes the exit to subscribers, then to waiters; from then on the
   /// retention period runs.
   pub(crate) async fn finish(&self, ends: &watch::Sender<Option<Exit>>, exit: Exit) {
+    self.signaler.lock().unwrap_or_else(|p| p.into_inner()).take();
     let exit = ended(exit, self.signalled.get().map(String::as_str), cfg!(windows));
     self.emit(Output::Exit(exit.clone())).await;
     self.finished_at.get_or_init(Instant::now);

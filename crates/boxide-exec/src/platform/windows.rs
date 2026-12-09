@@ -1,10 +1,38 @@
 //! Windows processes: no POSIX signals or process groups; any signal ends the
 //! process tree.
 
+use process_wrap::tokio::JobObjectHandle;
+
 use crate::Exit;
 
-/// Windows has no process groups; `signal_group` ends the tree instead.
-pub fn own_group(_command: &mut tokio::process::Command) {}
+/// Ends a Windows process tree: piped children use a Win32 Job Object from
+/// `process-wrap`; terminal children spawned by `portable-pty` fall back to
+/// `taskkill`.
+pub enum Signaler {
+  Job { pid: i64, handle: JobObjectHandle },
+  Pid(i64),
+}
+
+impl Signaler {
+  pub fn job(pid: i64, handle: JobObjectHandle) -> Self {
+    Self::Job { pid, handle }
+  }
+
+  pub fn pid(pid: i64) -> Self {
+    Self::Pid(pid)
+  }
+
+  pub fn signal(&self, name: &str) {
+    match self {
+      Self::Job { pid, handle } => {
+        if let Err(e) = handle.terminate(1) {
+          tracing::debug!("process {pid}: {name}: terminate job: {e}");
+        }
+      }
+      Self::Pid(pid) => signal_group(*pid, name),
+    }
+  }
+}
 
 /// Windows has no inherited signal dispositions to reset.
 pub fn default_signals(_command: &mut tokio::process::Command) {}

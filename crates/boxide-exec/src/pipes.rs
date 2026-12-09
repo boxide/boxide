@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use process_wrap::tokio::CommandWrap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -17,39 +18,52 @@ const READ_CHUNK: usize = 256 * 1024;
 
 pub(crate) fn spawn(spec: &Spec, tasks: &TaskTracker, cancel: &CancellationToken) -> Result<Arc<Proc>, Error> {
   let program = &spec.argv[0];
-  let mut command = tokio::process::Command::new(program);
-  command.args(&spec.argv[1..]);
-  if !spec.cwd.is_empty() {
-    command.current_dir(&spec.cwd);
-  }
-  if spec.clear_env {
-    command.env_clear();
-  }
-  command.envs(spec.env.iter().cloned());
-  command.stdin(if spec.no_stdin {
-    Stdio::null()
-  } else {
-    Stdio::piped()
+  let mut command = CommandWrap::with_new(program, |command| {
+    command.args(&spec.argv[1..]);
+    if !spec.cwd.is_empty() {
+      command.current_dir(&spec.cwd);
+    }
+    if spec.clear_env {
+      command.env_clear();
+    }
+    command.envs(spec.env.iter().cloned());
+    command.stdin(if spec.no_stdin {
+      Stdio::null()
+    } else {
+      Stdio::piped()
+    });
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    platform::default_signals(command);
   });
-  command.stdout(Stdio::piped());
-  command.stderr(Stdio::piped());
-  platform::own_group(&mut command);
-  platform::default_signals(&mut command);
+  #[cfg(unix)]
+  command.wrap(process_wrap::tokio::ProcessGroup::leader());
+  #[cfg(windows)]
+  command.wrap(process_wrap::tokio::JobObject);
+
   let mut child = command.spawn().map_err(|error| Error::Start {
     program: program.clone(),
     error,
   })?;
   let pid = child.id().map(i64::from).unwrap_or(-1);
-  let (proc, ends) = Proc::new(spec, pid, false, None);
+  #[cfg(windows)]
+  let signaler = (&*child as &dyn std::any::Any)
+    .downcast_ref::<process_wrap::tokio::JobObjectChild>()
+    .map(|j| platform::Signaler::job(pid, j.job_handle().clone()))
+    .unwrap_or_else(|| platform::Signaler::pid(pid));
+  #[cfg(not(windows))]
+  let signaler = platform::Signaler::pid(pid);
+
+  let (proc, ends) = Proc::with_signaler(spec, pid, false, None, signaler);
   let Ends {
     mut input,
     exit: exit_tx,
   } = ends;
 
-  let mut stdin = child.stdin.take();
+  let mut stdin = child.stdin().take();
   // Both are piped above, so they are present.
-  let stdout = child.stdout.take().expect("stdout is piped");
-  let stderr = child.stderr.take().expect("stderr is piped");
+  let stdout = child.stdout().take().expect("stdout is piped");
+  let stderr = child.stderr().take().expect("stderr is piped");
   let out = tasks.spawn(pump(stdout, proc.clone(), Output::Stdout));
   let err = tasks.spawn(pump(stderr, proc.clone(), Output::Stderr));
   let cancel = cancel.clone();

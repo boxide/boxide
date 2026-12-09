@@ -8,10 +8,19 @@ use nix::unistd::Pid;
 
 use crate::{Exit, signals};
 
-/// Makes a piped child lead a new process group, so a signal reaches the
-/// commands it starts too. A terminal's child leads its own session already.
-pub fn own_group(command: &mut tokio::process::Command) {
-  command.process_group(0);
+/// Signals a process group (Unix) or job object (Windows).
+pub struct Signaler {
+  pid: i64,
+}
+
+impl Signaler {
+  pub fn pid(pid: i64) -> Self {
+    Self { pid }
+  }
+
+  pub fn signal(&self, name: &str) {
+    signal_group(self.pid, name);
+  }
 }
 
 /// Signals a piped child gets back at their default disposition before
@@ -134,41 +143,9 @@ pub fn end_of_input(master: &dyn portable_pty::MasterPty) -> Vec<u8> {
   }
 }
 
-/// Whether this machine has a terminfo entry for the terminal type `name`,
-/// looked up where ncurses looks (terminfo(5)): `$TERMINFO`,
-/// `~/.terminfo`, `$TERMINFO_DIRS`, then the system directories, each with
-/// entries under their first letter or its hexadecimal code (macOS).
+/// Whether this machine has a valid compiled terminfo entry for `name`.
 pub fn has_terminfo(name: &str) -> bool {
-  use std::path::PathBuf;
-  let Some(first) = name.chars().next() else {
-    return false;
-  };
-  if name.contains('/') {
-    return false;
-  }
-  let mut dirs: Vec<PathBuf> = Vec::new();
-  if let Some(dir) = std::env::var_os("TERMINFO") {
-    dirs.push(dir.into());
-  }
-  if let Some(home) = std::env::var_os("HOME") {
-    dirs.push(PathBuf::from(home).join(".terminfo"));
-  }
-  if let Some(list) = std::env::var_os("TERMINFO_DIRS") {
-    dirs.extend(std::env::split_paths(&list).filter(|d| !d.as_os_str().is_empty()));
-  }
-  dirs.extend(
-    [
-      "/etc/terminfo",
-      "/lib/terminfo",
-      "/usr/share/terminfo",
-      "/usr/lib/terminfo",
-      "/usr/local/share/terminfo",
-    ]
-    .map(PathBuf::from),
-  );
-  let letter = first.to_string();
-  let hex = format!("{:x}", u32::from(first));
-  dirs.iter().any(|dir| dir.join(&letter).join(name).exists() || dir.join(&hex).join(name).exists())
+  !name.is_empty() && !name.contains('/') && terminfo::Database::from_name(name).is_ok()
 }
 
 /// Waits for output on a terminal, so its reader can stop without the

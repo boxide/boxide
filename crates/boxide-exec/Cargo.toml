@@ -11,8 +11,8 @@ publish.workspace = true
 [dependencies]
 boxide-proto.workspace = true
 bytes.workspace = true
-libc.workspace = true
 portable-pty.workspace = true
+process-wrap.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -22,9 +22,7 @@ vt100.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll", "signal", "term"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+terminfo.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
