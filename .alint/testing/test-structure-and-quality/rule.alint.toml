@@ -1,0 +1,22 @@
+name = "test-structure-and-quality"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a single Rust test file for test organization and failure fidelity.
+
+Principle:
+Tests should be organized by subsystem so failures are easy to locate and maintain, and every test must actually fail when the behavior under test regresses rather than silently swallowing errors, panics, or skipped assertions.
+
+Report a violation when this file does any of the following:
+1. Monolithic test file mixing unrelated subsystems: a very large test file (roughly >800 lines) that bundles 3 or more distinct, independently testable subsystems (for example, handshake + flow-control credits + liveness ping/pong + teardown, or basic CRUD + locking + symlinks + watch notifications + confinement/policy) into a single flat file instead of splitting into focused test modules.
+2. Tests that silently ignore errors or cannot fail: a test discards `Result` or `JoinHandle` values with `let _ = ...` on the operation or spawned task under test, converts real setup/execution failures into `eprintln!` + early `return` instead of failing, or places its assertions inside branches/loops that can be skipped without failing the test.
+
+Anchor the finding on line 1 (for monolithic structure) or on the specific `#[test]` / `#[tokio::test]` function (for tests that silently ignore errors or cannot fail). Describe the concrete issue and the shape of the fix.
+
+Do NOT report:
+- Small or focused test files (under ~400 lines) covering a single module or concern (such as signal parsing, exit codes, or terminal screen modeling).
+- Missing crate-wide contract tests (such as `Send + Sync` assertions) that may live in a sibling test file.
+- Intentional `let _ = ...` on teardown cleanup, channel sends whose receiver is already intentionally dropped to test teardown, or drop-order helpers.
+- Intentional timeout-based negative assertions (e.g., waiting briefly with `timeout(...).await.unwrap_or_default()` or `.is_err()` to verify that no unexpected output, event, or signal is emitted).
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""

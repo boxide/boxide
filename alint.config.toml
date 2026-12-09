@@ -1,0 +1,52 @@
+# alint covers structural Rust API, module-boundary, and test-quality judgments
+# that clippy and rustfmt cannot express.
+
+[[config.group]]
+ignores = [
+  "**/target/**",
+  "**/node_modules/**",
+  "**/dist/**",
+  "**/build.rs",
+]
+
+# Non-test Rust library source files.
+[[config.group]]
+files = ["crates/*/src/**/*.rs"]
+ignores = [
+  "crates/*/src/**/*_test.rs",
+  "crates/*/src/**/tests.rs",
+  "crates/*/src/**/tests/**/*.rs",
+]
+
+[config.group.plugins]
+rust-api = "./.alint/rust-api"
+
+[config.group.rules]
+"rust-api/crate-facade-visibility" = "warn"
+"rust-api/ergonomic-builders-and-defaults" = "warn"
+"rust-api/async-handle-ergonomics" = "warn"
+"rust-api/module-cohesion-and-boundaries" = "warn"
+
+# Public library crate roots: crate-level documentation and entry-point guide.
+[[config.group]]
+files = ["crates/*/src/lib.rs"]
+
+[config.group.plugins]
+rust-api = "./.alint/rust-api"
+
+[config.group.rules]
+"rust-api/crate-root-docs" = "warn"
+
+# Test files (unit test modules in separate files and integration tests).
+[[config.group]]
+files = [
+  "crates/*/src/**/*test*.rs",
+  "crates/*/src/**/tests/**/*.rs",
+  "crates/*/tests/**/*.rs",
+]
+
+[config.group.plugins]
+testing = "./.alint/testing"
+
+[config.group.rules]
+"testing/test-structure-and-quality" = "warn"

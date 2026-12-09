@@ -1,0 +1,27 @@
+name = "ergonomic-builders-and-defaults"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a single Rust source file for ergonomic construction, defaults, return-value safety, and forward-compatible public enums.
+
+Principle:
+Public Rust library types should be hard to misuse and easy to evolve without breaking callers. Multi-field configuration or request structs should provide `Default`, a focused constructor, or builder/chainable setter methods so callers do not have to spell out every optional field in a struct literal. RAII guards, subscriptions, permits, and builders whose return value carries an important side effect or lifetime should carry `#[must_use]`. Public error, configuration, and event enums that are likely to gain variants over time should be marked `#[non_exhaustive]` so downstream matches remain forward-compatible.
+
+Report a violation when this file does any of the following:
+1. A public configuration, options, or request struct with 4 or more public fields that lacks ergonomic construction — specifically:
+   - has NO `Default` implementation AND NO builder/chainable setter methods (even if it has a multi-argument positional `new(...)` constructor that still leaves many optional public fields to mutate directly), OR
+   - derives `Default` with 5 or more public fields (including required or commonly tuned fields) but provides zero constructors or builder/chainable setter helpers.
+2. A public RAII guard, subscription handle, permit, or builder type (`pub struct` / `pub enum`) defined in this file that lacks `#[must_use]`, so accidentally dropping a value of that type silently cancels or discards its effect.
+3. A public `enum` representing library errors (e.g., `#[derive(thiserror::Error)]` or implementing `std::error::Error`), protocol/runtime events, or extensible configuration options that lacks `#[non_exhaustive]`.
+
+Anchor the finding on the `pub struct`, `pub enum`, or `pub fn` declaration. Suggest the abstract improvement (implementing `Default` or adding a constructor/builder, adding `#[must_use]`, or marking the enum `#[non_exhaustive]`).
+
+Do NOT report:
+- Plain data-transfer or value structs with 3 or fewer fields (such as an exit status or key-value pair) that are intentionally constructed as struct literals.
+- Constructor, factory, or session methods returning `Result<_, _>` (already `#[must_use]` in `std`) or returning a builder/guard/subscription type defined elsewhere (report missing `#[must_use]` only on the `pub struct` / `pub enum` definition itself, never on methods returning it).
+- FFI/binding structs annotated with attributes like `#[napi(object)]`, `#[repr(C)]`, or generated protobuf/wire types where the external schema dictates fields and derives.
+- Closed, mathematically complete or tiny binary enums (e.g., 2-variant policies or fixed wire discriminants) where exhaustive matching by callers is intentional.
+- Private or `pub(crate)` structs and enums.
+- Code inside `#[cfg(test)]` modules or test files.
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""

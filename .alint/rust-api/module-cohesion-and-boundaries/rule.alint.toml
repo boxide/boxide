@@ -1,0 +1,22 @@
+name = "module-cohesion-and-boundaries"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a single Rust source file for module cohesion and separation of responsibilities.
+
+Principle:
+A Rust module should own one cohesive responsibility so that independent concerns can evolve, be reviewed, and be tested without wading through unrelated machinery. When a single file grows large by interleaving distinct layers — such as public facade types, configuration builders, wire framing/codec logic, handshake negotiation, and background async driver loops — changes to one layer risk entangling the others.
+
+Report a violation when this file combines 3 or more distinct architectural concerns that change for different reasons in one large file (roughly >300 lines of non-test code), for example:
+1. Mixing crate-root facade declarations (`pub mod`, `pub use`), public domain/config/error types, and substantial runtime orchestration or process/connection lifecycle logic all inside `lib.rs`.
+2. Mixing public client/server API handles, configuration structs, low-level wire codec/framing functions, handshake state machines, and background async read/write driver loops in a single monolithic source file.
+3. Mixing FFI/binding glue, business-logic option parsing, request dispatch/encoding, and a large inline test suite in one file when separating binding glue from core adapter logic would clarify the boundary.
+
+Anchor the finding on line 1 (or the first major section boundary where unrelated concerns begin). Name the distinct responsibilities currently interleaved in this file and suggest cohesive submodule boundaries.
+
+Do NOT report:
+- Small or medium single-purpose files (under ~300 lines of non-test code) even if they contain a type, its `impl`, and a few small helper functions or trait conversions.
+- Files whose length comes from implementing one cohesive concern (such as a single protocol dispatcher covering many request variants of the same RPC service, or a single policy matcher with comprehensive path rules).
+- Test-only files (a separate rule covers test structure).
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""
