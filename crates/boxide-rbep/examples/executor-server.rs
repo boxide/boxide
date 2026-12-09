@@ -1,8 +1,15 @@
-//! Native Rust RBEP v1 executor server with full cross-platform PTY (`boxide-exec`)
-//! and host filesystem (`boxide-fs`) support.
+//! Native Rust RBEP v1 executor server example with full cross-platform PTY
+//! (`boxide-exec`) and host filesystem (`boxide-fs`) support.
+//!
+//! NOTE: This example intentionally uses a minimal sequential `FsRequest` loop
+//! without attaching `HostFsWatcher` (`fs.watch` is stripped from `FsMounted`).
+//! Without `fs.watch`, FUSE3 clients keep `SmallFileCache` TTL at 5s and pay
+//! remote `open`/`release` RTTs once expired. For production throughput
+//! (concurrent `FsRequest` dispatch + `HostFsWatcher` `FsEventBatch` pushing
+//! 300s TTL and zero-RTT warm small-file reads), use `HostFs::serve_stream`.
 //!
 //! Usage:
-//!   cargo run -p boxide-rbep --example executor-server -- --root /tmp/boxide-mac-dir --listen 127.0.0.1:17788
+//!   cargo run -p boxide-rbep --example executor-server -- --root /tmp/boxide-dir --listen 127.0.0.1:17788
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -276,9 +283,13 @@ async fn handle_fs(stream: boxide_rbep::Stream, mount: rbep::FsMount, root_map: 
 
   eprintln!("[boxide-rust] FsMount OK: {req_root} -> {}", host_root.display());
 
+  let mut mounted_reply = fs.mounted_reply(lock_mode);
+  // This minimal example does not run `HostFsWatcher` (`HostFs::serve_stream`),
+  // so do not advertise `fs.watch` to FUSE clients.
+  mounted_reply.capabilities.retain(|c| c != boxide_fs::rbep_cap::WATCH);
   let mounted = frame::Body::FsResponse(rbep::FsResponse {
     id: 0,
-    body: Some(rbep::fs_response::Body::Mounted(fs.mounted_reply(lock_mode))),
+    body: Some(rbep::fs_response::Body::Mounted(mounted_reply)),
   });
   if sender.send(mounted).await.is_err() {
     return;
