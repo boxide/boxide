@@ -1,6 +1,8 @@
 [workspace]
 members = [
   "crates/boxide-proto",
+  "crates/boxide-rbep",
+  "crates/boxide-exec",
   "crates/boxide-fs",
   "crates/boxide-napi",
 ]
@@ -10,8 +12,8 @@ resolver = "2"
 version = "0.1.0"
 authors = ["Boxide Contributors"]
 edition = "2024"
-rust-version = "1.88"
-description = "Boxide execution protocol (RBEP v1) and native cross-platform host filesystem engine"
+rust-version = "1.91"
+description = "Boxide execution protocol (RBEP v1), remote exec, and native cross-platform host/FUSE3 filesystem engine"
 documentation = "https://github.com/boxide/boxide"
 readme = "README.md"
 homepage = "https://github.com/boxide/boxide"
@@ -20,13 +22,34 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+backon = "1.6"
+boxide-exec = { path = "crates/boxide-exec" }
 boxide-fs = { path = "crates/boxide-fs" }
 boxide-proto = { path = "crates/boxide-proto" }
+boxide-rbep = { path = "crates/boxide-rbep" }
+bytes = "1"
+futures-util = "0.3"
+fuser = { version = "0.19", default-features = false }
+libc = "0.2"
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-build = "2"
 napi-derive = "2"
+nix = { version = "0.30", features = ["signal"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+portable-pty = "0.9"
+process-wrap = { version = "11", features = ["tokio1"] }
 prost = "0.14"
 prost-build = "0.14"
 protoc-bin-vendored = "3"
 tempfile = "3"
+terminfo = "0.9"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+vt100 = "0.18"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
