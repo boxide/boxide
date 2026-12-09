@@ -15,6 +15,7 @@ pub mod rbep_cap {
   pub const OWNERSHIP: &str = "fs.ownership";
   pub const COMPOUND: &str = "fs.compound";
   pub const PREFETCH_TREE: &str = "fs.prefetch-tree";
+  pub const WATCH: &str = "fs.watch";
 }
 
 /// Real OS and mount capabilities reported in `rbep.v1.FsMounted.capabilities`.
@@ -38,6 +39,8 @@ pub struct FsCapabilities {
   pub compound: bool,
   /// `fs.prefetch-tree`: server supports batched `FsPrefetchTree`.
   pub prefetch_tree: bool,
+  /// `fs.watch`: server pushes debounced `FsEventBatch` change notifications.
+  pub watch: bool,
 }
 
 impl FsCapabilities {
@@ -71,6 +74,7 @@ impl FsCapabilities {
       ownership: false,
       compound: true,
       prefetch_tree: true,
+      watch: is_unix || is_windows,
     })
   }
 
@@ -100,6 +104,9 @@ impl FsCapabilities {
     }
     if self.prefetch_tree {
       caps.push(rbep_cap::PREFETCH_TREE.to_owned());
+    }
+    if self.watch {
+      caps.push(rbep_cap::WATCH.to_owned());
     }
     caps
   }
