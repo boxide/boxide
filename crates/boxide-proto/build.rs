@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     proto_root.join("rbep").join("v1").join("session.proto"),
     proto_root.join("rbep").join("v1").join("exec.proto"),
     proto_root.join("rbep").join("v1").join("fs.proto"),
+    proto_root.join("rbep").join("v1").join("fs_event.proto"),
   ];
 
   for proto in &protos {

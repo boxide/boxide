@@ -6,6 +6,8 @@ syntax = "proto3";
 
 package rbep.v1;
 
+import "rbep/v1/fs_event.proto";
+
 enum FsFileType {
   FS_FILE_TYPE_UNSPECIFIED = 0;
   FS_FILE_TYPE_REGULAR = 1;
@@ -367,6 +369,7 @@ message FsRequest {
     FsSetLock setlock = 23;
     FsCreateAndWrite create_and_write = 24;
     FsPrefetchTree prefetch_tree = 25;
+    FsWatchControl watch_control = 26;
   }
 }
 
@@ -389,5 +392,6 @@ message FsResponse {
     FsStatFsReply statfs = 13;
     FsLockReply lock = 14;
     FsPrefetchTreeReply prefetch_tree = 15;
+    FsEventBatch fs_events = 16;
   }
 }
