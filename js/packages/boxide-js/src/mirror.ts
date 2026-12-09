@@ -14,6 +14,27 @@ import { createRootResolver, fsCapabilities, FsHost } from '@boxide/remote-fs';
 const IS_WINDOWS = process.platform === 'win32';
 const DEFAULT_TERM_GRACE_MS = 5000;
 
+/**
+ * Environment variables stripped from remote `ExecStart.env` on `MirrorHost`
+ * to prevent command resolution hijacking, shared-library injection, or shell
+ * startup execution. Checked case-insensitively (e.g. Windows `Path`).
+ */
+const BLOCKED_ENV_VARS = new Set([
+  'BASH_ENV',
+  'DYLD_FRAMEWORK_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'ENV',
+  'GIT_EXEC_PATH',
+  'GIT_SSH_COMMAND',
+  'IFS',
+  'LD_LIBRARY_PATH',
+  'LD_PRELOAD',
+  'NODE_OPTIONS',
+  'PATH',
+  'ZDOTDIR',
+]);
+
 export interface MirrorFsOptions {
   /** Local host directories the remote peer is allowed to mount. */
   allowedRoots: string[];
@@ -27,11 +48,18 @@ export interface MirrorFsOptions {
 
 export interface MirrorExecOptions {
   /**
-   * Strict allowlist of command basenames (e.g. `['node', 'git', 'rg']`).
-   * Requests with an empty `argv` or a command basename not in this list are
-   * rejected with `StatusCode.PERMISSION`.
+   * Strict allowlist of bare command names (e.g. `['node', 'git', 'rg']`).
+   * Requests with an empty `argv`, a path separator or leading dot in `argv[0]`,
+   * or a command name not in this list are rejected with `StatusCode.PERMISSION`.
    */
   allowedCommands: string[];
+  /**
+   * Local host directories that remote `ExecStart.cwd` values are confined to.
+   * Defaults to `fs.allowedRoots` (plus `cwd` when configured). When empty and
+   * no `fs.allowedRoots` or `cwd` is configured, remote peers cannot supply a
+   * custom `cwd`.
+   */
+  allowedCwds?: string[];
   /** Default working directory when `ExecStart.cwd` is empty. */
   cwd?: string;
   /** Optional lazy `node-pty` loader; enables `exec.pty` for reverse exec when provided. */
@@ -45,11 +73,26 @@ export interface MirrorOptions {
   fs?: MirrorFsOptions;
 }
 
+const hasDisallowedCommandPath = (command: string): boolean =>
+  command.includes('/') ||
+  command.includes('\\') ||
+  command.startsWith('.') ||
+  (IS_WINDOWS && command.includes(':'));
+
 const normalizeCommandName = (command: string): string => {
   if (!command) return '';
   const base = path.basename(command);
   if (!IS_WINDOWS) return base;
   return base.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
+};
+
+const sanitizeEnv = (env: Record<string, string>): Record<string, string> => {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (BLOCKED_ENV_VARS.has(key.toUpperCase())) continue;
+    clean[key] = value;
+  }
+  return clean;
 };
 
 /**
@@ -62,6 +105,8 @@ export class MirrorHost {
   private readonly execHost?: ExecHost;
   private readonly allowedCommands: Set<string>;
   private readonly defaultExecCwd?: string;
+  private readonly resolveExecCwd?: (root: Uint8Array) => string;
+  private readonly grantedCapabilities: ReadonlySet<string>;
   readonly capabilities: string[];
 
   constructor(options: MirrorOptions) {
@@ -72,6 +117,13 @@ export class MirrorHost {
         .map((cmd) => normalizeCommandName(cmd))
         .filter((cmd) => cmd.length > 0),
     );
+
+    const execAllowedCwds = options.exec?.allowedCwds ?? [
+      ...(options.fs?.allowedRoots ?? []),
+      ...(options.exec?.cwd ? [options.exec.cwd] : []),
+    ];
+    this.resolveExecCwd =
+      execAllowedCwds.length > 0 ? createRootResolver(execAllowedCwds) : undefined;
 
     const caps: string[] = [];
     if (options.fs) {
@@ -93,10 +145,15 @@ export class MirrorHost {
       caps.push(...execCapabilities(Boolean(options.exec.pty)));
     }
     this.capabilities = caps;
+    this.grantedCapabilities = new Set(caps);
   }
 
   /** Handles one reverse `StreamOpen` from the server. */
   open(open: StreamOpen, context: StreamContext): StreamHandler {
+    const localContext: StreamContext = {
+      ...context,
+      granted: this.grantedCapabilities,
+    };
     switch (open.kind.case) {
       case 'fs': {
         if (!this.fsHost) {
@@ -106,7 +163,7 @@ export class MirrorHost {
         if (this.fsReadOnly && !mount.readOnly) {
           throw new Refusal(StatusCode.PERMISSION, 'mirror fs is read-only');
         }
-        return this.fsHost.open(mount, context);
+        return this.fsHost.open(mount, localContext);
       }
       case 'exec': {
         if (!this.execHost) {
@@ -117,6 +174,12 @@ export class MirrorHost {
           throw new Refusal(StatusCode.PERMISSION, 'command is required for mirrored exec');
         }
         const rawCommand = start.argv[0];
+        if (hasDisallowedCommandPath(rawCommand)) {
+          throw new Refusal(
+            StatusCode.PERMISSION,
+            `command "${rawCommand}" must be a bare command name without path separators`,
+          );
+        }
         const normalized = normalizeCommandName(rawCommand);
         if (!normalized || !this.allowedCommands.has(normalized)) {
           throw new Refusal(
@@ -124,9 +187,22 @@ export class MirrorHost {
             `command "${path.basename(rawCommand)}" is not allowed`,
           );
         }
-        const effectiveStart: ExecStart =
-          this.defaultExecCwd && !start.cwd ? { ...start, cwd: this.defaultExecCwd } : start;
-        return this.execHost.open(effectiveStart, context);
+        let effectiveCwd = this.defaultExecCwd ?? '';
+        if (start.cwd) {
+          if (!this.resolveExecCwd) {
+            throw new Refusal(
+              StatusCode.PERMISSION,
+              `cwd "${start.cwd}" is not allowed (no allowedCwds or fs.allowedRoots configured)`,
+            );
+          }
+          effectiveCwd = this.resolveExecCwd(Buffer.from(start.cwd));
+        }
+        const effectiveStart: ExecStart = {
+          ...start,
+          cwd: effectiveCwd,
+          env: sanitizeEnv(start.env),
+        };
+        return this.execHost.open(effectiveStart, localContext);
       }
       case 'attach': {
         throw new Refusal(StatusCode.UNSUPPORTED, 'exec.hold is not supported');

@@ -1,7 +1,6 @@
 //! Node.js / Bun `napi-rs` bindings for `boxide-fs`.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use boxide_fs::{FsCapabilities, HostFs, PathPolicy, RootConfinement, probe_case_sensitivity};
 use boxide_proto::rbep::v1;
@@ -90,7 +89,7 @@ pub struct NativeHostFsOptions {
 /// Native RBEP v1 host filesystem engine backed by [`boxide_fs::HostFs`].
 #[napi]
 pub struct NativeHostFs {
-  inner: Arc<HostFs>,
+  inner: HostFs,
 }
 
 #[napi]
@@ -99,9 +98,7 @@ impl NativeHostFs {
   #[napi(factory)]
   pub fn open(root: String, options: Option<NativeHostFsOptions>) -> Result<Self> {
     let fs = open_host_fs(&root, options).map_err(napi::Error::from_reason)?;
-    Ok(Self {
-      inner: Arc::new(fs),
-    })
+    Ok(Self { inner: fs })
   }
 
   /// Canonical or configured root path served by this mount.
@@ -125,7 +122,10 @@ impl NativeHostFs {
   /// Probed filesystem capabilities for this mount.
   #[napi]
   pub fn capabilities(&self) -> JsFsCapabilities {
-    self.inner.capabilities().clone().into()
+    let mut caps = self.inner.capabilities().clone();
+    // NativeHostFs dispatches individual RPCs without a host watcher stream.
+    caps.watch = false;
+    caps.into()
   }
 
   /// Encode the initial `rbep.v1.FsMounted` reply as a Protobuf `Buffer`.
@@ -191,7 +191,11 @@ fn encode_mounted_reply(fs: &HostFs, lock_mode: Option<&str>) -> std::result::Re
     Some(raw) => parse_lock_mode(raw)?,
     None => fs.lock_mode(),
   };
-  Ok(fs.mounted_reply(mode).encode_to_vec())
+  let mut mounted = fs.mounted_reply(mode);
+  // NativeHostFs dispatches individual RPCs and does not run a host watcher
+  // stream, so it must never advertise `fs.watch`.
+  mounted.capabilities.retain(|cap| cap != "fs.watch");
+  Ok(mounted.encode_to_vec())
 }
 
 fn dispatch_request_bytes(fs: &HostFs, request_bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -296,6 +300,7 @@ mod tests {
     assert!(mounted.read_only);
     assert_eq!(mounted.max_io_bytes, DEFAULT_MAX_IO_BYTES);
     assert!(mounted.capabilities.contains(&"fs.compound".to_owned()));
+    assert!(!mounted.capabilities.contains(&"fs.watch".to_owned()));
 
     let remote_bytes = encode_mounted_reply(&host_fs, Some("remote")).unwrap();
     let mounted_remote = v1::FsMounted::decode(remote_bytes.as_slice()).unwrap();

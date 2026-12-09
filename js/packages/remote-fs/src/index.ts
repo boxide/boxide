@@ -13,4 +13,5 @@ export {
   type NativeHostFs,
   type NativeHostFsConstructor,
   type NativeHostFsOptions,
+  type NativeHostFsStatic,
 } from './native';

@@ -2021,3 +2021,189 @@ fn watch_overflow_folds_large_bursts_into_single_overflow_event() {
   assert_eq!(folded.len(), 1);
   assert_eq!(folded[0].kind, v1::FsEventKind::Overflow as i32);
 }
+
+#[tokio::test]
+async fn policy_fails_closed_for_unknown_or_forgotten_inode() {
+  let dir = TempDir::new().unwrap();
+  fs::write(dir.path().join("visible.txt"), b"ok").unwrap();
+  let policy = PathPolicy::new(dir.path(), vec!["secret.txt".into()], Vec::new());
+  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+
+  // Unknown inode (never looked up) must fail closed with ENOENT when policy is active.
+  let resp = call(
+    &host_fs,
+    v1::fs_request::Body::Getattr(v1::FsGetAttr {
+      ino: 99_999,
+      fh: None,
+    }),
+  )
+  .await;
+  expect_err(resp, errno::ENOENT);
+
+  // Lookup, then Forget -> subsequent Getattr must fail closed with ENOENT.
+  let ino = match call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"visible.txt".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap().ino,
+    other => panic!("expected Entry, got {other:?}"),
+  };
+  let _ = call(
+    &host_fs,
+    v1::fs_request::Body::Forget(v1::FsForget {
+      items: vec![v1::FsForgetItem { ino, nlookup: 1 }],
+    }),
+  )
+  .await;
+  let resp = call(&host_fs, v1::fs_request::Body::Getattr(v1::FsGetAttr { ino, fh: None })).await;
+  expect_err(resp, errno::ENOENT);
+}
+
+#[tokio::test]
+async fn policy_preserves_hardlink_readonly_enforcement_after_unlinking_sibling() {
+  let dir = TempDir::new().unwrap();
+  fs::create_dir_all(dir.path().join("ro")).unwrap();
+  fs::write(dir.path().join("ro/locked.txt"), b"immutable").unwrap();
+  fs::hard_link(dir.path().join("ro/locked.txt"), dir.path().join("alias.txt")).unwrap();
+
+  let policy = PathPolicy::new(dir.path(), Vec::new(), vec!["ro".into()]);
+  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+
+  // Look up both hardlinks so the inode tracks both `alias.txt` and `ro/locked.txt`.
+  let alias_ino = match call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"alias.txt".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap().ino,
+    other => panic!("expected alias.txt Entry, got {other:?}"),
+  };
+  let ro_ino = match call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"ro".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap().ino,
+    other => panic!("expected ro Entry, got {other:?}"),
+  };
+  let locked_ino = match call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ro_ino,
+      name: b"locked.txt".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap().ino,
+    other => panic!("expected locked.txt Entry, got {other:?}"),
+  };
+  assert_eq!(locked_ino, alias_ino);
+
+  // Opening the inode for write must be rejected with EROFS because one of its
+  // tracked hardlink paths (`ro/locked.txt`) is read-only.
+  let open_wr = call(
+    &host_fs,
+    v1::fs_request::Body::Open(v1::FsOpen {
+      ino: alias_ino,
+      flags: linux_flags::O_RDWR,
+      ..Default::default()
+    }),
+  )
+  .await;
+  expect_err(open_wr, errno::EROFS);
+
+  // Unlinking `alias.txt` must keep `ro/locked.txt` tracked so writes remain EROFS
+  // and reads still succeed.
+  let unlink_resp = call(
+    &host_fs,
+    v1::fs_request::Body::Unlink(v1::FsUnlink {
+      parent: ROOT_INO,
+      name: b"alias.txt".to_vec(),
+    }),
+  )
+  .await;
+  assert!(matches!(unlink_resp, v1::fs_response::Body::Ok(_)));
+
+  let open_wr_after = call(
+    &host_fs,
+    v1::fs_request::Body::Open(v1::FsOpen {
+      ino: locked_ino,
+      flags: linux_flags::O_RDWR,
+      ..Default::default()
+    }),
+  )
+  .await;
+  expect_err(open_wr_after, errno::EROFS);
+
+  let open_ro_after = call(
+    &host_fs,
+    v1::fs_request::Body::Open(v1::FsOpen {
+      ino: locked_ino,
+      flags: linux_flags::O_RDONLY,
+      ..Default::default()
+    }),
+  )
+  .await;
+  assert!(matches!(open_ro_after, v1::fs_response::Body::Opened(_)));
+}
+
+#[tokio::test]
+async fn policy_blocks_uppercase_ssh_and_env_on_case_insensitive_policy() {
+  let dir = TempDir::new().unwrap();
+  fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+  fs::write(dir.path().join(".ssh/id_ed25519"), b"private").unwrap();
+  fs::write(dir.path().join(".env.production"), b"SECRET=1").unwrap();
+
+  let policy = PathPolicy::new(dir.path(), vec![".ssh".into(), "**/.env.production".into()], Vec::new()).with_case_insensitive(true);
+  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+
+  let ssh_resp = call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b".SSH".to_vec(),
+    }),
+  )
+  .await;
+  expect_err(ssh_resp, errno::ENOENT);
+
+  let env_resp = call(
+    &host_fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b".ENV.PRODUCTION".to_vec(),
+    }),
+  )
+  .await;
+  expect_err(env_resp, errno::ENOENT);
+}
+
+#[test]
+fn resolve_relative_rejects_absolute_path_across_multi_root_confinement() {
+  let root_a = TempDir::new().unwrap();
+  let root_b = TempDir::new().unwrap();
+  let other_file = root_b.path().join("other.txt");
+  fs::write(&other_file, b"from root b").unwrap();
+
+  let confinement = crate::confinement::RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
+  let host_fs = HostFs::with_confinement(confinement, root_a.path(), false).unwrap();
+
+  // Even though `other_file` is inside `root_b` (allowed by confinement),
+  // `resolve_relative` must reject absolute paths so it cannot escape `root_a`.
+  let err = host_fs.resolve_relative(&other_file).unwrap_err();
+  assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+}

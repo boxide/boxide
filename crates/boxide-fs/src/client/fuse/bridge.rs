@@ -41,7 +41,12 @@ pub(super) struct FuserBridge {
 
 impl Filesystem for FuserBridge {
   fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-    let _ = config.set_max_write(MAX_WRITE_BYTES);
+    let max_write = if self.fs.config.max_io_bytes > 0 {
+      self.fs.config.max_io_bytes.clamp(4096, MAX_WRITE_BYTES)
+    } else {
+      MAX_WRITE_BYTES
+    };
+    let _ = config.set_max_write(max_write);
     let _ = config.set_max_background(MAX_BACKGROUND_REQUESTS);
     let _ = config.set_congestion_threshold(CONGESTION_THRESHOLD);
 

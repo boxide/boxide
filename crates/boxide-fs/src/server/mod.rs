@@ -113,7 +113,6 @@ impl HostFsBuilder {
       (self.root, None, None)
     };
 
-    let policy = self.policy.filter(|p| !p.is_empty());
     let metadata = std::fs::symlink_metadata(&root)?;
     let (backend, file_root) = if metadata.is_file() {
       let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -129,6 +128,17 @@ impl HostFsBuilder {
     };
 
     let case_insensitive = backend.case_insensitive();
+    let policy = self.policy.filter(|p| !p.is_empty()).map(|p| {
+      if case_insensitive {
+        p.with_case_insensitive(true)
+      } else {
+        p
+      }
+    });
+    let mut paths = policy::InodePaths::default();
+    if let Some(ref attr) = file_root {
+      paths.record(attr.ino, String::new());
+    }
     let effective_lock_mode = match self.lock_mode {
       v1::FsLockMode::Unspecified => v1::FsLockMode::Local,
       other => other,
@@ -166,7 +176,7 @@ impl HostFsBuilder {
         generation: 1,
         case_insensitive,
         policy,
-        paths: Mutex::new(policy::InodePaths::default()),
+        paths: Mutex::new(paths),
         self_echo: watch::SelfEchoFilter::default(),
       }),
     })
@@ -258,7 +268,14 @@ impl HostFs {
 
   /// Resolve a path relative to this `HostFs` root while enforcing confinement.
   pub fn resolve_relative(&self, rel: impl AsRef<Path>) -> Result<PathBuf, ConfinementError> {
-    let candidate = self.inner.root_path.join(rel.as_ref());
+    let rel = rel.as_ref();
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+      return Err(ConfinementError::EscapesRoot {
+        requested: rel.to_path_buf(),
+        resolved: rel.to_path_buf(),
+      });
+    }
+    let candidate = self.inner.root_path.join(rel);
     if let Some(confinement) = &self.inner.confinement {
       confinement.resolve(&candidate)
     } else {

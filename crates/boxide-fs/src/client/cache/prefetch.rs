@@ -44,11 +44,13 @@ impl ReadSource for FsRpcClient {
   }
 }
 
+type SharedHandle = Arc<Mutex<HandleState>>;
+
 /// Per-handle adaptive read prefetcher.
 pub(crate) struct Prefetcher<S: ReadSource = FsRpcClient> {
   source: Arc<S>,
   max_request_size: usize,
-  handles: Mutex<HashMap<u64, Arc<Mutex<HandleState>>>>,
+  handles: Mutex<HashMap<u64, (u64, SharedHandle)>>,
 }
 
 #[derive(Clone)]
@@ -129,7 +131,8 @@ impl<S: ReadSource> Prefetcher<S> {
     let max_req = self.max_request_size;
     let handle = {
       let mut map = self.handles.lock().await;
-      Arc::clone(map.entry(fh).or_insert_with(|| Arc::new(Mutex::new(HandleState::new(ino, fh, max_req)))))
+      let (_, handle) = map.entry(fh).or_insert_with(|| (ino, Arc::new(Mutex::new(HandleState::new(ino, fh, max_req)))));
+      Arc::clone(handle)
     };
 
     let mut state = handle.lock().await;
@@ -138,19 +141,19 @@ impl<S: ReadSource> Prefetcher<S> {
 
   /// Drops all cached and in-flight prefetch state for every handle pointing to `ino`.
   pub(crate) async fn invalidate_inode(&self, ino: u64) {
-    let mut map = self.handles.lock().await;
-    let mut to_remove = Vec::new();
-    for (&fh, handle) in map.iter() {
+    // Snapshot and detach matching handles under `self.handles`, then drop the
+    // map lock BEFORE locking individual handles so invalidating one inode
+    // never stalls `read()` or `release_handle()` on unrelated files.
+    let matching: Vec<SharedHandle> = {
+      let mut map = self.handles.lock().await;
+      let fhs: Vec<u64> = map.iter().filter_map(|(&fh, (handle_ino, _))| (*handle_ino == ino).then_some(fh)).collect();
+      fhs.into_iter().filter_map(|fh| map.remove(&fh).map(|(_, handle)| handle)).collect()
+    };
+    for handle in matching {
       let mut state = handle.lock().await;
-      if state.ino == ino {
-        state.reset(0);
-        state.backward_window.clear();
-        state.backward_bytes = 0;
-        to_remove.push(fh);
-      }
-    }
-    for fh in to_remove {
-      map.remove(&fh);
+      state.reset(0);
+      state.backward_window.clear();
+      state.backward_bytes = 0;
     }
   }
 

@@ -224,6 +224,20 @@ pub fn credited(frame: &Frame) -> usize {
   }
 }
 
+/// Upper bound on permits a peer's `Credit` frames may accumulate on a single
+/// semaphore, preventing `Semaphore::add_permits` panics on untrusted input.
+fn add_credit(sem: &Semaphore, bytes: u64, peer_limit: usize) -> Result<(), String> {
+  let max_permits = peer_limit.saturating_mul(8).min(usize::MAX >> 4).min(Semaphore::MAX_PERMITS);
+  let Ok(n) = usize::try_from(bytes) else {
+    return Err(format!("credit overflow: {bytes} bytes exceeds platform limit"));
+  };
+  if n > max_permits || sem.available_permits().saturating_add(n) > max_permits {
+    return Err(format!("credit overflow: {bytes} bytes exceeds safe window limit {max_permits}"));
+  }
+  sem.add_permits(n);
+  Ok(())
+}
+
 /// One stream's delivery and its send credit.
 struct Route {
   tx: mpsc::UnboundedSender<Frame>,
@@ -239,7 +253,7 @@ struct Inner {
   session_credit: Arc<Semaphore>,
   peer_limit: usize,
   ended: CancellationToken,
-  reason: Mutex<Option<String>>,
+  reason: Arc<Mutex<Option<String>>>,
   missed_pongs: AtomicUsize,
   incoming_rx: Mutex<Option<mpsc::Receiver<IncomingStream>>>,
 }
@@ -297,7 +311,8 @@ impl Session {
     let mut reader = FramedRead::new(read, new_frame_codec(own_frame_bytes));
     let (out, out_rx) = mpsc::unbounded_channel::<Frame>();
     let ended = CancellationToken::new();
-    tokio::spawn(write_frames(write, out_rx, ended.clone()));
+    let reason = Arc::new(Mutex::new(None));
+    tokio::spawn(write_frames(write, out_rx, ended.clone(), reason.clone()));
 
     let implementation = hello.implementation.unwrap_or_else(|| rbep::Implementation {
       name: "boxide".into(),
@@ -342,7 +357,7 @@ impl Session {
       }
     };
     let peer_limit = limit(welcome.max_frame_bytes);
-    let inner = start_driver(reader, out, ended, welcome, peer_limit, true, ping_interval);
+    let inner = start_driver(reader, out, ended, reason, welcome, peer_limit, true, ping_interval);
     Ok(Self { inner })
   }
 
@@ -366,7 +381,8 @@ impl Session {
     let mut reader = FramedRead::new(read, new_frame_codec(own_frame_bytes));
     let (out, out_rx) = mpsc::unbounded_channel::<Frame>();
     let ended = CancellationToken::new();
-    tokio::spawn(write_frames(write, out_rx, ended.clone()));
+    let reason = Arc::new(Mutex::new(None));
+    tokio::spawn(write_frames(write, out_rx, ended.clone(), reason.clone()));
 
     let refuse = |code: rbep::StatusCode, message: String| {
       let _ = out.send(Frame {
@@ -436,17 +452,25 @@ impl Session {
     });
 
     let peer_limit = limit(hello.max_frame_bytes);
-    let inner = start_driver(reader, out, ended, welcome, peer_limit, false, ping_interval);
+    let inner = start_driver(reader, out, ended, reason, welcome, peer_limit, false, ping_interval);
     Ok(Arc::new(Self { inner }))
   }
 
   /// Takes the receiver for streams opened by the remote peer via `StreamOpen`.
   ///
   /// Returns `Some` at most once per session. If the returned receiver is
-  /// dropped or full, subsequent remote `StreamOpen` frames are rejected with
-  /// `StatusCode::Unsupported`.
+  /// dropped, subsequent remote `StreamOpen` frames are rejected with
+  /// `StatusCode::Unsupported`; if the bounded queue is full, they are
+  /// rejected with `StatusCode::Unavailable`.
   pub fn take_incoming_streams(&self) -> Option<mpsc::Receiver<IncomingStream>> {
     self.inner.incoming_rx.lock().unwrap_or_else(|e| e.into_inner()).take()
+  }
+
+  /// Explicitly declines remote-opened streams by dropping the incoming
+  /// stream receiver. Subsequent remote `StreamOpen` frames are rejected
+  /// immediately with `StatusCode::Unsupported`.
+  pub fn reject_incoming_streams(&self) {
+    drop(self.take_incoming_streams());
   }
 
   pub fn welcome(&self) -> &rbep::Welcome {
@@ -551,25 +575,41 @@ impl StreamSender {
   /// Sends a frame body, waiting for stream and session credit first when it
   /// carries data.
   pub async fn send(&self, body: frame::Body) -> Result<(), SessionError> {
+    let stream_ended = || {
+      if self.inner.ended.is_cancelled() {
+        SessionError::Ended(self.inner.reason())
+      } else {
+        SessionError::Ended(format!("stream {} closed", self.id))
+      }
+    };
+    if self.credit.is_closed() {
+      return Err(stream_ended());
+    }
     let frame = Frame {
       stream: self.id,
       body: Some(body),
       extensions: HashMap::new(),
     };
+    let encoded_len = frame.encoded_len();
     let bytes = credited(&frame);
+    if encoded_len > self.inner.peer_limit || bytes > self.inner.peer_limit {
+      return Err(SessionError::Protocol(format!(
+        "frame size {encoded_len} (credited {bytes}) exceeds peer frame limit {}",
+        self.inner.peer_limit
+      )));
+    }
     let permits = if bytes > 0 {
       let n = u32::try_from(bytes).map_err(|_| SessionError::Protocol("a frame larger than 4 GiB".into()))?;
-      let ended = || SessionError::Ended(self.inner.reason());
       // Keep both permits alive until both are acquired and the frame is
       // enqueued; if cancelled mid-wait, dropping the first permit refunds
       // stream credit automatically.
       let stream_permit = tokio::select! {
-        acquired = self.credit.acquire_many(n) => acquired.map_err(|_| ended())?,
-        () = self.inner.ended.cancelled() => return Err(ended()),
+        acquired = self.credit.acquire_many(n) => acquired.map_err(|_| stream_ended())?,
+        () = self.inner.ended.cancelled() => return Err(SessionError::Ended(self.inner.reason())),
       };
       let session_permit = tokio::select! {
-        acquired = self.inner.session_credit.acquire_many(n) => acquired.map_err(|_| ended())?,
-        () = self.inner.ended.cancelled() => return Err(ended()),
+        acquired = self.inner.session_credit.acquire_many(n) => acquired.map_err(|_| SessionError::Ended(self.inner.reason()))?,
+        () = self.inner.ended.cancelled() => return Err(SessionError::Ended(self.inner.reason())),
       };
       Some((stream_permit, session_permit))
     } else {
@@ -587,6 +627,7 @@ impl StreamSender {
 
   /// Ends the stream with a status (spec §4).
   pub fn close(&self, code: rbep::StatusCode, message: &str) {
+    self.credit.close();
     if self.inner.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id).is_some() {
       self.inner.send_now(
         self.id,
@@ -648,10 +689,12 @@ impl Drop for StreamReceiver {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_driver<R>(
   reader: FramedRead<R, LengthDelimitedCodec>,
   out: mpsc::UnboundedSender<Frame>,
   ended: CancellationToken,
+  reason: Arc<Mutex<Option<String>>>,
   welcome: rbep::Welcome,
   peer_limit: usize,
   local_is_odd: bool,
@@ -670,7 +713,7 @@ where
     session_credit: Arc::new(Semaphore::new(initial_session_credit(peer_limit))),
     peer_limit,
     ended,
-    reason: Mutex::new(None),
+    reason,
     missed_pongs: AtomicUsize::new(0),
     incoming_rx: Mutex::new(Some(incoming_rx)),
   });
@@ -684,6 +727,7 @@ async fn write_frames<W: AsyncWrite + Send + Unpin + 'static>(
   mut write: W,
   mut rx: mpsc::UnboundedReceiver<Frame>,
   ended: CancellationToken,
+  reason: Arc<Mutex<Option<String>>>,
 ) {
   let mut buffer = Vec::new();
   loop {
@@ -700,7 +744,16 @@ async fn write_frames<W: AsyncWrite + Send + Unpin + 'static>(
       encode_frame(&frame, &mut buffer);
       next = rx.try_recv().ok();
     }
-    if write.write_all(&buffer).await.is_err() || write.flush().await.is_err() {
+    let write_res = match write.write_all(&buffer).await {
+      Ok(()) => write.flush().await,
+      Err(err) => Err(err),
+    };
+    if let Err(err) = write_res {
+      let mut held = reason.lock().unwrap_or_else(|e| e.into_inner());
+      if held.is_none() {
+        *held = Some(format!("transport write: {err}"));
+      }
+      drop(held);
       ended.cancel();
       break;
     }
@@ -729,7 +782,11 @@ async fn read_frames<R: AsyncRead + Send + Unpin + 'static>(
     };
     if frame.stream == 0 {
       match frame.body {
-        Some(frame::Body::Credit(credit)) => inner.session_credit.add_permits(credit.bytes as usize),
+        Some(frame::Body::Credit(credit)) => {
+          if let Err(err) = add_credit(&inner.session_credit, credit.bytes, inner.peer_limit) {
+            break format!("protocol error: {err}");
+          }
+        }
         Some(frame::Body::Ping(ping)) => inner.send_now(
           0,
           frame::Body::Pong(rbep::Pong {
@@ -807,13 +864,22 @@ async fn read_frames<R: AsyncRead + Send + Unpin + 'static>(
       if let Err(err) = incoming_tx.try_send(incoming) {
         // Drop the unsent IncomingStream (and its StreamReceiver) before
         // locking `routes` to avoid deadlocking with StreamReceiver::drop.
-        drop(err);
+        let (code, message) = match err {
+          mpsc::error::TrySendError::Full(unsent) => {
+            drop(unsent);
+            (rbep::StatusCode::Unavailable, "incoming stream queue full")
+          }
+          mpsc::error::TrySendError::Closed(unsent) => {
+            drop(unsent);
+            (rbep::StatusCode::Unsupported, "incoming streams are not accepted")
+          }
+        };
         inner.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame.stream);
         inner.send_now(
           frame.stream,
           frame::Body::Close(rbep::StreamClose {
-            code: rbep::StatusCode::Unsupported.into(),
-            message: "incoming streams are not accepted".into(),
+            code: code.into(),
+            message: message.into(),
           }),
         );
       }
@@ -822,12 +888,15 @@ async fn read_frames<R: AsyncRead + Send + Unpin + 'static>(
     let mut routes = inner.routes.lock().unwrap_or_else(|e| e.into_inner());
     match &frame.body {
       Some(frame::Body::Credit(credit)) => {
-        if let Some(route) = routes.get(&frame.stream) {
-          route.credit.add_permits(credit.bytes as usize);
+        if let Some(route) = routes.get(&frame.stream)
+          && let Err(err) = add_credit(&route.credit, credit.bytes, inner.peer_limit)
+        {
+          break format!("protocol error: {err}");
         }
       }
       Some(frame::Body::Close(_)) => {
         if let Some(route) = routes.remove(&frame.stream) {
+          route.credit.close();
           let _ = route.tx.send(frame);
         }
       }

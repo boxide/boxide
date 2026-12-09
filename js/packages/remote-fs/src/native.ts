@@ -12,28 +12,31 @@ export interface NativeFsCapabilities {
 }
 
 export interface NativeHostFsOptions {
-  allowedRoots: string[];
-  maxFrameBytes?: number;
+  allowedRoots?: string[];
+  exclude?: string[];
+  lockMode?: string;
   readOnly?: boolean;
-  requestedRoot?: string | null;
+  readOnlyPaths?: string[];
 }
 
 export interface NativeHostFs {
-  readonly capabilities: NativeFsCapabilities;
-  handleRequest: (requestBytes: Buffer | Uint8Array) => Promise<Buffer>;
-  handleRequestSync: (requestBytes: Buffer | Uint8Array) => Buffer;
-  readonly isCaseSensitive: boolean;
-  readonly isReadOnly: boolean;
-  mountedReply: () => Buffer;
-  readonly root: string;
+  capabilities: () => NativeFsCapabilities;
+  handleRequest: (requestBytes: Buffer) => Promise<Buffer>;
+  handleRequestSync: (requestBytes: Buffer) => Buffer;
+  isCaseSensitive: () => boolean;
+  isReadOnly: () => boolean;
+  mountedReply: (lockMode?: string | null) => Buffer;
+  root: () => string;
 }
 
-export interface NativeHostFsConstructor {
-  open: (options: NativeHostFsOptions) => NativeHostFs;
+export interface NativeHostFsStatic {
+  open: (root: string, options?: NativeHostFsOptions | null) => NativeHostFs;
 }
+
+export type NativeHostFsConstructor = NativeHostFsStatic;
 
 export interface NativeBoxideAddon {
-  NativeHostFs: NativeHostFsConstructor;
+  NativeHostFs: NativeHostFsStatic;
   fsCapabilities: (dir?: string | null) => NativeFsCapabilities;
   isPathCaseSensitive: (dir: string) => boolean;
   resolveRoot: (allowedRoots: string[], requested: string) => string;

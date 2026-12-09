@@ -12,7 +12,7 @@ import {
   FsFileType,
   type MirrorOptions,
   Refusal,
-  type ServerSession,
+  ServerSession,
   StatusCode,
 } from '../index';
 
@@ -103,7 +103,7 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
 
       // 3. Concurrently, server reverse-opens ExecStart for an allowed command (even stream 4)
       const reverseAllowedProc = serverSession.exec(
-        [process.execPath, '-e', 'process.stdout.write("reverse-exec-ok")'],
+        [path.basename(process.execPath), '-e', 'process.stdout.write("reverse-exec-ok")'],
         { noStdin: true },
       );
       expect(reverseAllowedProc.id).toBe(4);
@@ -246,6 +246,183 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
       clientSession.close(StatusCode.OK, 'done');
     } finally {
       rmSync(serverDir, { force: true, recursive: true });
+    }
+  });
+
+  it('rejects path-qualified commands like /tmp/evil/git and ./git when allowedCommands is configured', async () => {
+    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-path-server-'));
+    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-path-client-'));
+    try {
+      const { clientSession, serverSession } = createDuplexPair(serverDir, {
+        exec: {
+          allowedCommands: ['git'],
+          cwd: clientDir,
+        },
+        fs: {
+          allowedRoots: [clientDir],
+        },
+      });
+      await clientSession.connect();
+
+      for (const badCmd of ['/tmp/evil/git', './git', '../git', 'dir\\git']) {
+        const proc = serverSession.exec([badCmd, '--version'], { noStdin: true });
+        await expect(proc.exited).rejects.toBeInstanceOf(Refusal);
+        await expect(proc.exited).rejects.toMatchObject({
+          code: StatusCode.PERMISSION,
+        });
+      }
+
+      clientSession.close(StatusCode.OK, 'done');
+    } finally {
+      rmSync(serverDir, { force: true, recursive: true });
+      rmSync(clientDir, { force: true, recursive: true });
+    }
+  });
+
+  it('strips dangerous environment variables from remote exec while preserving safe variables', async () => {
+    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-env-server-'));
+    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-env-client-'));
+    try {
+      const { clientSession, serverSession } = createDuplexPair(serverDir, {
+        exec: {
+          allowedCommands: [path.basename(process.execPath)],
+          cwd: clientDir,
+        },
+        fs: {
+          allowedRoots: [clientDir],
+        },
+      });
+      await clientSession.connect();
+
+      const proc = serverSession.exec(
+        [
+          path.basename(process.execPath),
+          '-e',
+          'process.stdout.write(JSON.stringify({ PATH: process.env.PATH, LD_PRELOAD: process.env.LD_PRELOAD, DYLD_INSERT_LIBRARIES: process.env.DYLD_INSERT_LIBRARIES, NODE_OPTIONS: process.env.NODE_OPTIONS, GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND, SAFE_VAR: process.env.SAFE_VAR }))',
+        ],
+        {
+          env: {
+            DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+            GIT_SSH_COMMAND: 'evil-ssh',
+            LD_PRELOAD: '/tmp/evil.so',
+            NODE_OPTIONS: '--require=/tmp/evil.js',
+            PATH: '/tmp/evil-bin',
+            Path: '/tmp/evil-win-bin',
+            SAFE_VAR: 'preserved',
+          },
+          noStdin: true,
+        },
+      );
+
+      const out = JSON.parse(await collectStream(proc.stdout)) as Record<string, string | undefined>;
+      expect(await proc.exited).toEqual({ code: 0 });
+      expect(out.PATH).not.toBe('/tmp/evil-bin');
+      expect(out.LD_PRELOAD).toBeUndefined();
+      expect(out.DYLD_INSERT_LIBRARIES).toBeUndefined();
+      expect(out.NODE_OPTIONS).toBeUndefined();
+      expect(out.GIT_SSH_COMMAND).toBeUndefined();
+      expect(out.SAFE_VAR).toBe('preserved');
+
+      clientSession.close(StatusCode.OK, 'done');
+    } finally {
+      rmSync(serverDir, { force: true, recursive: true });
+      rmSync(clientDir, { force: true, recursive: true });
+    }
+  });
+
+  it('confines remote exec cwd to allowed roots and rejects /etc', async () => {
+    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-cwd-server-'));
+    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-cwd-client-'));
+    try {
+      const { clientSession, serverSession } = createDuplexPair(serverDir, {
+        exec: {
+          allowedCommands: [path.basename(process.execPath)],
+          cwd: clientDir,
+        },
+        fs: {
+          allowedRoots: [clientDir],
+        },
+      });
+      await clientSession.connect();
+
+      const outsideCwd = process.platform === 'win32' ? os.homedir() : '/etc';
+      const escapedProc = serverSession.exec(
+        [path.basename(process.execPath), '-e', 'process.stdout.write(process.cwd())'],
+        { cwd: outsideCwd, noStdin: true },
+      );
+      await expect(escapedProc.exited).rejects.toBeInstanceOf(Refusal);
+      await expect(escapedProc.exited).rejects.toMatchObject({
+        code: StatusCode.PERMISSION,
+      });
+
+      const allowedProc = serverSession.exec(
+        [path.basename(process.execPath), '-e', 'process.stdout.write("cwd-ok")'],
+        { cwd: clientDir, noStdin: true },
+      );
+      expect(await collectStream(allowedProc.stdout)).toBe('cwd-ok');
+      expect(await allowedProc.exited).toEqual({ code: 0 });
+
+      clientSession.close(StatusCode.OK, 'done');
+    } finally {
+      rmSync(serverDir, { force: true, recursive: true });
+      rmSync(clientDir, { force: true, recursive: true });
+    }
+  });
+
+  it('allows reverse FsMount against an exec-only server whose Welcome does not grant fs', async () => {
+    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-execonly-client-'));
+    try {
+      writeFileSync(path.join(clientDir, 'hello.txt'), 'from-client-fs', 'utf8');
+      const token = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+
+      // Exec-only server: only grants 'exec' in Welcome (no 'fs' capability).
+      const peer: { client?: ClientSession; server?: ServerSession } = {};
+      const serverSession = new ServerSession({
+        capabilities: ['exec'],
+        checkToken: (got) => Buffer.from(got).equals(Buffer.from(token)),
+        end: () => peer.client?.transportEnded(),
+        implementation: { name: 'exec-only-server', version: '1.0' },
+        open: () => {
+          throw new Refusal(StatusCode.UNSUPPORTED, 'not needed in this test');
+        },
+        write: (bytes) => queueMicrotask(() => peer.client?.message(bytes)),
+      });
+      peer.server = serverSession;
+
+      const clientSession = new ClientSession({
+        capabilities: ['exec', 'exec.pgroup', 'exec.signals.posix', 'fs', 'fs.write'],
+        end: () => peer.server?.transportEnded(),
+        implementation: { name: 'mirror-client', version: '1.0' },
+        onStreamOpen: createMirrorHandler({
+          fs: { allowedRoots: [clientDir] },
+        }),
+        token,
+        write: (bytes) => queueMicrotask(() => peer.server?.message(bytes)),
+      });
+      peer.client = clientSession;
+
+      const welcome = await clientSession.connect();
+      expect(welcome.capabilities).toContain('exec');
+      expect(welcome.capabilities).not.toContain('fs');
+
+      // Reverse FsMount must still succeed using MirrorHost's own local fs capabilities.
+      const reverseFs = serverSession.openFs({
+        readOnly: true,
+        root: Buffer.from(clientDir),
+      });
+      const mounted = await reverseFs.mounted;
+      expect(mounted.readOnly).toBe(true);
+
+      const lookup = await reverseFs.request({
+        case: 'lookup',
+        value: { name: Buffer.from('hello.txt'), parent: 1n },
+      });
+      expect(lookup.case).toBe('entry');
+
+      reverseFs.close(StatusCode.OK, 'done');
+      clientSession.close(StatusCode.OK, 'done');
+    } finally {
+      rmSync(clientDir, { force: true, recursive: true });
     }
   });
 });

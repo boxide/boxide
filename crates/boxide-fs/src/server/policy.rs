@@ -6,7 +6,7 @@
 //! hidden from lookup, directory listing, tree prefetch, and symlink
 //! resolution, and read-only subtrees reject mutating operations with `EROFS`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use boxide_proto::rbep::v1::FsForgetItem;
@@ -21,6 +21,7 @@ pub struct PathPolicy {
   roots: Vec<String>,
   exclude: Vec<String>,
   read_only: Vec<String>,
+  case_insensitive: bool,
 }
 
 impl PathPolicy {
@@ -43,7 +44,15 @@ impl PathPolicy {
       roots,
       exclude: normalize_rules(exclude),
       read_only: normalize_rules(read_only),
+      case_insensitive: false,
     }
+  }
+
+  /// Configure whether path and glob comparisons match case-insensitively
+  /// (enabled automatically by `HostFs` on case-insensitive filesystems).
+  pub fn with_case_insensitive(mut self, case_insensitive: bool) -> Self {
+    self.case_insensitive = case_insensitive;
+    self
   }
 
   /// True when neither `exclude` nor `read_only` rules are configured.
@@ -70,21 +79,31 @@ impl PathPolicy {
     }
     let abs = normalize_abs(&abs_path.to_string_lossy());
     for rule in &self.exclude {
-      if match_abs_rule(rule, &abs) {
+      if match_abs_rule(rule, &abs, self.case_insensitive) {
         return true;
       }
     }
     // Also check relative rules when `abs` lies inside one of our mount roots.
+    let abs_cmp = if self.case_insensitive {
+      abs.to_lowercase()
+    } else {
+      abs.clone()
+    };
     for root in &self.roots {
-      let rel = if root.is_empty() {
-        abs.strip_prefix('/')
-      } else if abs == *root {
+      let root_cmp = if self.case_insensitive {
+        root.to_lowercase()
+      } else {
+        root.clone()
+      };
+      let rel = if root_cmp.is_empty() {
+        abs_cmp.strip_prefix('/')
+      } else if abs_cmp == root_cmp {
         Some("")
       } else {
-        abs.strip_prefix(&format!("{root}/"))
+        abs_cmp.strip_prefix(&format!("{root_cmp}/"))
       };
       if let Some(rel) = rel
-        && self.exclude.iter().any(|rule| !is_absolute_rule(rule) && match_rel_rule(rule, rel))
+        && self.exclude.iter().any(|rule| !is_absolute_rule(rule) && match_rel_rule(rule, rel, self.case_insensitive))
       {
         return true;
       }
@@ -142,11 +161,11 @@ impl PathPolicy {
       if is_absolute_rule(rule) {
         for root in &self.roots {
           let abs = join_abs(root, rel);
-          if match_abs_rule(rule, &abs) {
+          if match_abs_rule(rule, &abs, self.case_insensitive) {
             return true;
           }
         }
-      } else if match_rel_rule(rule, rel) {
+      } else if match_rel_rule(rule, rel, self.case_insensitive) {
         return true;
       }
     }
@@ -154,13 +173,14 @@ impl PathPolicy {
   }
 }
 
-/// Tracks `ino -> rel_path` inside `HostFs`, mirroring FUSE lookup/forget/rename lifecycles.
+/// Tracks `ino -> rel_paths` inside `HostFs`, mirroring FUSE lookup/forget/rename
+/// lifecycles and preserving all known hardlink paths per inode.
 pub(crate) struct InodePaths {
   entries: HashMap<u64, InodePathEntry>,
 }
 
 struct InodePathEntry {
-  rel_path: String,
+  rel_paths: BTreeSet<String>,
   nlookup: u64,
 }
 
@@ -170,7 +190,7 @@ impl Default for InodePaths {
     entries.insert(
       ROOT_INO,
       InodePathEntry {
-        rel_path: String::new(),
+        rel_paths: BTreeSet::from([String::new()]),
         nlookup: 1,
       },
     );
@@ -179,8 +199,9 @@ impl Default for InodePaths {
 }
 
 impl InodePaths {
-  pub(crate) fn get(&self, ino: u64) -> Option<&str> {
-    self.entries.get(&ino).map(|e| e.rel_path.as_str())
+  /// Returns all tracked mount-relative paths for `ino` (multiple for hardlinks).
+  pub(crate) fn paths(&self, ino: u64) -> Option<Vec<String>> {
+    self.entries.get(&ino).map(|e| e.rel_paths.iter().cloned().collect())
   }
 
   /// Reverse-looks up a tracked session inode by its mount-relative POSIX path.
@@ -191,9 +212,9 @@ impl InodePaths {
     }
     if case_insensitive {
       let lower = target.to_lowercase();
-      self.entries.iter().find_map(|(&ino, e)| (e.rel_path.to_lowercase() == lower).then_some(ino))
+      self.entries.iter().find_map(|(&ino, e)| e.rel_paths.iter().any(|p| p.to_lowercase() == lower).then_some(ino))
     } else {
-      self.entries.iter().find_map(|(&ino, e)| (e.rel_path == target).then_some(ino))
+      self.entries.iter().find_map(|(&ino, e)| e.rel_paths.contains(target).then_some(ino))
     }
   }
 
@@ -205,11 +226,11 @@ impl InodePaths {
       .entries
       .entry(ino)
       .and_modify(|entry| {
-        entry.rel_path = rel_path.clone();
+        entry.rel_paths.insert(rel_path.clone());
         entry.nlookup = entry.nlookup.saturating_add(1);
       })
-      .or_insert(InodePathEntry {
-        rel_path,
+      .or_insert_with(|| InodePathEntry {
+        rel_paths: BTreeSet::from([rel_path]),
         nlookup: 1,
       });
   }
@@ -235,9 +256,21 @@ impl InodePaths {
     }
     if case_insensitive {
       let lower = target.to_lowercase();
-      self.entries.retain(|&ino, e| ino == ROOT_INO || e.rel_path.to_lowercase() != lower);
+      self.entries.retain(|&ino, e| {
+        if ino == ROOT_INO {
+          return true;
+        }
+        e.rel_paths.retain(|p| p.to_lowercase() != lower);
+        !e.rel_paths.is_empty()
+      });
     } else {
-      self.entries.retain(|&ino, e| ino == ROOT_INO || e.rel_path != target);
+      self.entries.retain(|&ino, e| {
+        if ino == ROOT_INO {
+          return true;
+        }
+        e.rel_paths.remove(target);
+        !e.rel_paths.is_empty()
+      });
     }
   }
 
@@ -278,16 +311,24 @@ impl InodePaths {
       self.remove_path(new_rel, case_insensitive);
     }
     for entry in self.entries.values_mut() {
-      if eq(&entry.rel_path, old_rel) {
-        entry.rel_path = new_rel.to_string();
-      } else if let Some(rest) = strip_dir_prefix(&entry.rel_path, old_rel) {
-        entry.rel_path = format!("{new_rel}/{rest}");
-      } else if exchange {
-        if eq(&entry.rel_path, new_rel) {
-          entry.rel_path = old_rel.to_string();
-        } else if let Some(rest) = strip_dir_prefix(&entry.rel_path, new_rel) {
-          entry.rel_path = format!("{old_rel}/{rest}");
-        }
+      let old_paths = std::mem::take(&mut entry.rel_paths);
+      for path in old_paths {
+        let updated = if eq(&path, old_rel) {
+          new_rel.to_string()
+        } else if let Some(rest) = strip_dir_prefix(&path, old_rel) {
+          format!("{new_rel}/{rest}")
+        } else if exchange {
+          if eq(&path, new_rel) {
+            old_rel.to_string()
+          } else if let Some(rest) = strip_dir_prefix(&path, new_rel) {
+            format!("{old_rel}/{rest}")
+          } else {
+            path
+          }
+        } else {
+          path
+        };
+        entry.rel_paths.insert(updated);
       }
     }
   }
@@ -364,10 +405,18 @@ fn join_abs(root: &str, rel: &str) -> String {
   }
 }
 
-fn match_abs_rule(rule: &str, abs: &str) -> bool {
+fn match_abs_rule(rule: &str, abs: &str, case_insensitive: bool) -> bool {
   let rule = rule.trim_end_matches('/');
   if rule.is_empty() {
     return true;
+  }
+  if case_insensitive {
+    let rule = rule.to_lowercase();
+    let abs = abs.to_lowercase();
+    if abs == rule || abs.starts_with(&format!("{rule}/")) {
+      return true;
+    }
+    return filter_matches(&rule, &abs);
   }
   if abs == rule || abs.starts_with(&format!("{rule}/")) {
     return true;
@@ -375,9 +424,22 @@ fn match_abs_rule(rule: &str, abs: &str) -> bool {
   filter_matches(rule, abs)
 }
 
-fn match_rel_rule(rule: &str, rel: &str) -> bool {
+fn match_rel_rule(rule: &str, rel: &str, case_insensitive: bool) -> bool {
   let rule = rule.trim_end_matches('/');
   if rule.is_empty() || rel.is_empty() {
+    return false;
+  }
+  if case_insensitive {
+    let rule = rule.to_lowercase();
+    let rel = rel.to_lowercase();
+    if filter_matches(&rule, &rel) {
+      return true;
+    }
+    if !rule.contains(['*', '?', '[', '{'])
+      && (rel == rule || rel.starts_with(&format!("{rule}/")) || rel.ends_with(&format!("/{rule}")) || rel.contains(&format!("/{rule}/")))
+    {
+      return true;
+    }
     return false;
   }
   if filter_matches(rule, rel) {
@@ -644,5 +706,52 @@ mod tests {
     assert!(policy.symlink_targets_excluded("alice/repo/leak", "/Users/alice/.ssh/id_rsa"));
     assert!(policy.symlink_targets_excluded("alice/repo/leak", "../.ssh/id_rsa"));
     assert!(!policy.symlink_targets_excluded("alice/repo/ok", "../other/file.txt"));
+  }
+
+  #[test]
+  fn case_insensitive_policy_blocks_mixed_case_excludes_and_readonly() {
+    let policy = PathPolicy::new(
+      Path::new("/Users"),
+      vec![
+        ".ssh".into(),
+        "**/.env.production".into(),
+        "/Users/alice/.aws".into(),
+      ],
+      vec!["readonly".into()],
+    )
+    .with_case_insensitive(true);
+
+    assert!(policy.is_excluded(".SSH"));
+    assert!(policy.is_excluded(".SSH/ID_ED25519"));
+    assert!(policy.is_excluded("repo/.ENV.PRODUCTION"));
+    assert!(policy.is_excluded("ALICE/.AWS/credentials"));
+    assert!(policy.is_read_only("READONLY/config.toml"));
+    assert!(policy.symlink_targets_excluded("repo/leak", "/USERS/ALICE/.SSH/id_rsa"));
+    assert!(!policy.is_excluded("repo/src/main.rs"));
+  }
+
+  #[test]
+  fn inode_paths_preserves_remaining_hardlinks_after_single_unlink() {
+    let mut paths = InodePaths::default();
+    paths.record(42, "dir/link_a.txt".into());
+    paths.record(42, "readonly/link_b.txt".into());
+
+    assert_eq!(
+      paths.paths(42).unwrap(),
+      vec![
+        "dir/link_a.txt".to_string(),
+        "readonly/link_b.txt".to_string()
+      ]
+    );
+    assert_eq!(paths.find_ino("dir/link_a.txt", false), Some(42));
+    assert_eq!(paths.find_ino("readonly/link_b.txt", false), Some(42));
+
+    paths.remove_path("dir/link_a.txt", false);
+    assert_eq!(paths.paths(42).unwrap(), vec!["readonly/link_b.txt".to_string()]);
+    assert_eq!(paths.find_ino("dir/link_a.txt", false), None);
+    assert_eq!(paths.find_ino("readonly/link_b.txt", false), Some(42));
+
+    paths.remove_path("readonly/link_b.txt", false);
+    assert!(paths.paths(42).is_none());
   }
 }

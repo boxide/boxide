@@ -317,9 +317,10 @@ async fn flow_control_credit_blocks_send_and_returns_credit_on_recv() {
     let open = server.recv().await.expect("open");
     let stream_id = open.stream;
 
-    // Receive the first full-window payload (MIN_FRAME_BYTES).
-    let first = server.recv().await.expect("first payload");
-    assert_eq!(credited(&first), MIN_FRAME_BYTES);
+    // Receive the first full-window payload (two MIN_FRAME_BYTES / 2 frames).
+    let first_a = server.recv().await.expect("first payload part 1");
+    let first_b = server.recv().await.expect("first payload part 2");
+    assert_eq!(credited(&first_a) + credited(&first_b), MIN_FRAME_BYTES);
 
     // Wait briefly so the client's second send is guaranteed to be waiting on credit.
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -358,14 +359,16 @@ async fn flow_control_credit_blocks_send_and_returns_credit_on_recv() {
   let session = Session::connect(client_io, Hello::default()).await.expect("connect");
   let mut stream = session.open_exec(rbep::ExecStart::default()).expect("open");
 
-  // Exhaust the initial stream credit window (MIN_FRAME_BYTES).
-  stream
-    .sender
-    .send(frame::Body::ExecInput(rbep::ExecInput {
-      body: Some(rbep::exec_input::Body::Stdin(vec![b'a'; MIN_FRAME_BYTES])),
-    }))
-    .await
-    .expect("first send");
+  // Exhaust the initial stream credit window (MIN_FRAME_BYTES) without exceeding peer_limit per frame.
+  for _ in 0..2 {
+    stream
+      .sender
+      .send(frame::Body::ExecInput(rbep::ExecInput {
+        body: Some(rbep::exec_input::Body::Stdin(vec![b'a'; MIN_FRAME_BYTES / 2])),
+      }))
+      .await
+      .expect("initial send");
+  }
 
   // Next send must wait for the server's Credit frame.
   let sender = stream.sender.clone();
@@ -858,4 +861,142 @@ async fn bidirectional_mirror_multiplexes_forward_exec_and_reverse_fs_and_exec()
   client.close(rbep::StatusCode::Ok, "mirror done");
   let server_reason = tokio::time::timeout(Duration::from_secs(5), server.ended()).await.expect("server should observe client close");
   assert!(server_reason.contains("mirror done"), "unexpected reason: {server_reason}");
+}
+
+#[tokio::test]
+async fn credit_overflow_ends_session_without_panicking() {
+  // 1. Session-level (stream 0) credit overflow.
+  let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+  let mut server = MockPeer::new(server_io);
+  let server_task = tokio::spawn(async move {
+    server.handshake(vec!["exec".into()], MIN_FRAME_BYTES as u32).await;
+    server.send(0, frame::Body::Credit(rbep::Credit { bytes: u64::MAX })).await;
+  });
+
+  let session = Session::connect(client_io, Hello::default()).await.expect("connect");
+  let reason = tokio::time::timeout(Duration::from_secs(5), session.ended()).await.expect("session should end on credit overflow");
+  assert!(reason.contains("credit overflow"), "unexpected reason: {reason}");
+  server_task.await.unwrap();
+
+  // 2. Stream-level credit overflow.
+  let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+  let mut server = MockPeer::new(server_io);
+  let server_task = tokio::spawn(async move {
+    server.handshake(vec!["exec".into()], MIN_FRAME_BYTES as u32).await;
+    let open = server.recv().await.expect("open");
+    server.send(open.stream, frame::Body::Credit(rbep::Credit { bytes: u64::MAX })).await;
+  });
+
+  let session = Session::connect(client_io, Hello::default()).await.expect("connect");
+  let _stream = session.open_exec(rbep::ExecStart::default()).expect("open");
+  let reason = tokio::time::timeout(Duration::from_secs(5), session.ended()).await.expect("session should end on stream credit overflow");
+  assert!(reason.contains("credit overflow"), "unexpected reason: {reason}");
+  server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_frame_rejected_upfront_without_deadlock() {
+  let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+  let mut server = MockPeer::new(server_io);
+  let _server_task = tokio::spawn(async move {
+    server.handshake(vec!["exec".into()], MIN_FRAME_BYTES as u32).await;
+    let _open = server.recv().await;
+  });
+
+  let session = Session::connect(client_io, Hello::default()).await.expect("connect");
+  let stream = session.open_exec(rbep::ExecStart::default()).expect("open");
+
+  // Payload larger than peer_limit must fail immediately with Protocol error rather than deadlocking.
+  let oversized = vec![b'z'; MIN_FRAME_BYTES + 1];
+  let err = tokio::time::timeout(
+    Duration::from_secs(2),
+    stream.sender.send(frame::Body::ExecInput(rbep::ExecInput {
+      body: Some(rbep::exec_input::Body::Stdin(oversized)),
+    })),
+  )
+  .await
+  .expect("oversized send must not deadlock")
+  .expect_err("oversized send must fail");
+  assert!(matches!(err, SessionError::Protocol(_)), "expected Protocol error, got {err:?}");
+}
+
+#[tokio::test]
+async fn stream_close_wakes_blocked_send() {
+  let (client_io, server_io) = tokio::io::duplex(4 * MIN_FRAME_BYTES);
+  let mut server = MockPeer::new(server_io);
+  let server_task = tokio::spawn(async move {
+    server.handshake(vec!["exec".into()], MIN_FRAME_BYTES as u32).await;
+    let _open = server.recv().await;
+    let _a = server.recv().await;
+    let _b = server.recv().await;
+    let _close = server.recv().await;
+    server
+  });
+
+  let session = Session::connect(client_io, Hello::default()).await.expect("connect");
+  let stream = session.open_exec(rbep::ExecStart::default()).expect("open");
+
+  // Exhaust stream credit completely.
+  for _ in 0..2 {
+    stream
+      .sender
+      .send(frame::Body::ExecInput(rbep::ExecInput {
+        body: Some(rbep::exec_input::Body::Stdin(vec![b'a'; MIN_FRAME_BYTES / 2])),
+      }))
+      .await
+      .expect("exhaust credit");
+  }
+
+  let sender = stream.sender.clone();
+  let blocked = tokio::spawn(async move {
+    sender
+      .send(frame::Body::ExecInput(rbep::ExecInput {
+        body: Some(rbep::exec_input::Body::Stdin(vec![b'b'; 1024])),
+      }))
+      .await
+  });
+
+  tokio::time::sleep(Duration::from_millis(30)).await;
+  stream.sender.close(rbep::StatusCode::Cancelled, "cancelled");
+
+  let res = tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("blocked send should wake up on stream close").expect("join");
+  assert!(matches!(res, Err(SessionError::Ended(_))), "expected Ended error, got {res:?}");
+  let _server = server_task.await.unwrap();
+  assert!(!session.is_ended(), "closing one stream must not end the session");
+}
+
+#[tokio::test]
+async fn incoming_stream_queue_full_returns_unavailable_and_reject_returns_unsupported() {
+  let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+  let server_task = tokio::spawn(Session::accept(server_io, ServerConfig::default()));
+  let client = Session::connect(client_io, Hello::default()).await.expect("connect");
+  let server = server_task.await.unwrap().expect("accept");
+
+  // Fill the bounded incoming stream queue without draining it.
+  let mut held = Vec::new();
+  for _ in 0..INCOMING_STREAM_BUFFER {
+    held.push(server.open_exec(rbep::ExecStart::default()).expect("open"));
+  }
+  // One more stream overflows the queue -> StatusCode::Unavailable.
+  let mut overflow = server.open_exec(rbep::ExecStart::default()).expect("open overflow");
+  let close = tokio::time::timeout(Duration::from_secs(5), overflow.receiver.recv())
+    .await
+    .expect("timeout waiting for Unavailable")
+    .expect("Close frame");
+  assert!(matches!(
+    close.body,
+    Some(frame::Body::Close(rbep::StreamClose { code, .. })) if code == i32::from(rbep::StatusCode::Unavailable)
+  ));
+
+  // Explicitly rejecting incoming streams -> StatusCode::Unsupported.
+  client.reject_incoming_streams();
+  let mut rejected = server.open_exec(rbep::ExecStart::default()).expect("open after reject");
+  let close = tokio::time::timeout(Duration::from_secs(5), rejected.receiver.recv())
+    .await
+    .expect("timeout waiting for Unsupported")
+    .expect("Close frame");
+  assert!(matches!(
+    close.body,
+    Some(frame::Body::Close(rbep::StreamClose { code, .. })) if code == i32::from(rbep::StatusCode::Unsupported)
+  ));
 }

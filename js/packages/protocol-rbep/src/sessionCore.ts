@@ -263,7 +263,11 @@ export abstract class SessionCore<TStream extends BaseStream> {
     const bytes = creditedBytes(frame);
     if (bytes > 0) {
       await this.acquireCredit(stream, bytes);
-      if (this.ended || stream.closedBySelf || !this.streams.has(id)) return;
+      if (this.ended || stream.closedBySelf || !this.streams.has(id)) {
+        this.sessionSendAvailable += bytes;
+        if (!this.ended) this.drainSendWaiters();
+        return;
+      }
     }
     this.enqueue(frame);
   }
@@ -286,15 +290,21 @@ export abstract class SessionCore<TStream extends BaseStream> {
   }
 
   protected drainSendWaiters() {
+    const blockedStreams = new Set<TStream>();
     let i = 0;
     while (i < this.sendWaiters.length) {
       const w = this.sendWaiters[i];
-      if (w.stream.sendAvailable >= w.bytes && this.sessionSendAvailable >= w.bytes) {
+      if (
+        !blockedStreams.has(w.stream) &&
+        w.stream.sendAvailable >= w.bytes &&
+        this.sessionSendAvailable >= w.bytes
+      ) {
         this.sendWaiters.splice(i, 1);
         w.stream.sendAvailable -= w.bytes;
         this.sessionSendAvailable -= w.bytes;
         w.resolve();
       } else {
+        blockedStreams.add(w.stream);
         i += 1;
       }
     }
@@ -387,21 +397,23 @@ export abstract class SessionCore<TStream extends BaseStream> {
   protected flush(force = false) {
     this.flushScheduled = false;
     if (this.ended && !force) return;
-    for (const [streamId, bytes] of this.pendingCredit) {
-      if (bytes <= 0) continue;
-      if (streamId === 0) {
-        this.sessionRecvRemaining += bytes;
-      } else {
-        const stream = this.streams.get(streamId);
-        if (!stream) continue;
-        stream.recvRemaining += bytes;
+    if (!this.ended) {
+      for (const [streamId, bytes] of this.pendingCredit) {
+        if (bytes <= 0) continue;
+        if (streamId === 0) {
+          this.sessionRecvRemaining += bytes;
+        } else {
+          const stream = this.streams.get(streamId);
+          if (!stream) continue;
+          stream.recvRemaining += bytes;
+        }
+        this.outbox.push(
+          create(FrameSchema, {
+            body: { case: 'credit', value: { bytes: BigInt(bytes) } },
+            stream: streamId,
+          }),
+        );
       }
-      this.outbox.push(
-        create(FrameSchema, {
-          body: { case: 'credit', value: { bytes: BigInt(bytes) } },
-          stream: streamId,
-        }),
-      );
     }
     this.pendingCredit.clear();
     if (this.outbox.length === 0) return;
@@ -436,7 +448,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
         const reason = { code: frame.body.value.code, message: frame.body.value.message };
         if (stream.handler) {
           stream.handler.closed(reason);
-        } else if (stream.recvTail) {
+        } else if (stream.recvTail && reason.code === StatusCode.OK) {
           void stream.recvTail.then(() => stream.onClose?.(reason));
         } else {
           stream.onClose?.(reason);
@@ -508,9 +520,15 @@ export abstract class SessionCore<TStream extends BaseStream> {
     start: MessageInitShape<typeof ExecStartSchema>,
     handlers: ExecStreamHandlers,
   ): ExecStreamHandle {
+    let closeNotified = false;
+    const notifyClose = (reason: { code: StatusCode; message: string }) => {
+      if (closeNotified) return;
+      closeNotified = true;
+      handlers.onClose?.(reason);
+    };
     const stream = {
       closedBySelf: false,
-      onClose: handlers.onClose,
+      onClose: notifyClose,
       onFrame: (frame: Frame, bytes: number) => {
         if (frame.body.case !== 'execOutput') {
           if (bytes > 0) this.releaseCredit(id, bytes);
@@ -597,6 +615,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
         this.enqueue(
           create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
         );
+        notifyClose({ code, message });
       },
       id,
       resize: (rows, cols) => sendExec({ case: 'resize', value: { cols, rows } }),
@@ -789,8 +808,6 @@ export abstract class SessionCore<TStream extends BaseStream> {
     for (const stream of this.streams.values()) {
       if (stream.handler) {
         stream.handler.closed(reason);
-      } else if (stream.recvTail) {
-        void stream.recvTail.then(() => stream.onClose?.(reason));
       } else {
         stream.onClose?.(reason);
       }
@@ -801,6 +818,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
   finish(code: StatusCode, message: string, tell = true) {
     if (this.ended) return;
     this.ended = true;
+    this.pendingCredit.clear();
     if (tell) {
       this.outbox.push(
         create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: 0 }),
