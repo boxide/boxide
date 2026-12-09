@@ -1,0 +1,38 @@
+// RBEP v1 filesystem change-notification events (`fs.watch` capability).
+//
+// Carries both path semantics (for high-level watch/trace consumers) and
+// session-local inode metadata (for O(1) FUSE cache invalidation).
+syntax = "proto3";
+
+package rbep.v1;
+
+enum FsEventKind {
+  FS_EVENT_KIND_UNSPECIFIED = 0;
+  FS_EVENT_KIND_CREATE = 1;
+  FS_EVENT_KIND_WRITE = 2;
+  FS_EVENT_KIND_REMOVE = 3;
+  FS_EVENT_KIND_RENAME = 4;
+  FS_EVENT_KIND_CHMOD = 5;
+  FS_EVENT_KIND_OVERFLOW = 6;
+}
+
+message FsEvent {
+  FsEventKind kind = 1;
+  bytes path = 2;
+  bytes old_path = 3;
+  uint64 ino = 4;
+  uint64 parent_ino = 5;
+  bytes name = 6;
+}
+
+// Server → client on a file stream with `FsResponse.id == 0`.
+message FsEventBatch {
+  uint64 seq = 1;
+  repeated FsEvent events = 2;
+}
+
+// Client → server to toggle or tune host-side watching.
+message FsWatchControl {
+  bool enabled = 1;
+  uint32 debounce_ms = 2;
+}

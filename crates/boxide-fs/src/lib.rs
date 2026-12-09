@@ -1,12 +1,22 @@
-//! Cross-platform host filesystem engine (`HostFs`), root confinement,
-//! case-sensitivity probing, and RBEP v1 capability reporting.
+//! Cross-platform host filesystem server (`HostFs`), root confinement,
+//! capability reporting, and Linux FUSE3 client for RBEP v1 file streams.
 
-pub mod capabilities;
-pub mod case_sensitivity;
-pub mod confinement;
-pub mod host_fs;
+#![warn(unreachable_pub)]
+
+mod capabilities;
+mod case_sensitivity;
+mod confinement;
+mod error;
+mod lock_table;
+mod sync;
+
+pub mod client;
+pub mod server;
+pub mod wire;
 
 pub use capabilities::{FsCapabilities, rbep_cap};
 pub use case_sensitivity::probe_case_sensitivity;
 pub use confinement::{ConfinementError, RootConfinement};
-pub use host_fs::{DEFAULT_MAX_IO_BYTES, HostFs, HostFsError, ROOT_INO};
+pub use error::{Error, ErrorKind, HostFsError, Result};
+pub use server::{HostFs, HostFsBuilder, PathPolicy};
+pub use wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO};
