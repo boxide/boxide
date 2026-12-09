@@ -2,7 +2,7 @@
 //!
 //! Each outbound [`FsRequest`] receives a monotonic `id` correlated to a
 //! `oneshot` waiter. Unsolicited server-pushed [`FsEventBatch`] frames arrive
-//! with `id = 0` and are consumed via [`FsRpcClient::recv_events`].
+//! with `id = 0` and are consumed via [`FsClient::recv_events`].
 
 mod driver;
 
@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::sync::lock;
+use crate::transport::FsTransport;
 use crate::wire::errno::{EIO, EPROTO};
+use crate::wire::{DEFAULT_MAX_IO_BYTES, linux_flags};
 
 use driver::{PendingMap, PendingState, ReconnectConfig, StreamState, fail_all_and_cancel, read_mounted_stream, run_session_loop};
 
@@ -32,18 +34,18 @@ use driver::{PendingMap, PendingState, ReconnectConfig, StreamState, fail_all_an
 pub const DEFAULT_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
 /// Boxed inbound `FsResponse` stream returned by a [`SessionConnector`].
-pub type SessionResponseStream = Pin<Box<dyn Stream<Item = Result<FsResponse, String>> + Send + 'static>>;
+pub type SessionResponseStream = Pin<Box<dyn Stream<Item = crate::Result<FsResponse>> + Send + 'static>>;
 
 /// A freshly opened RBEP v1 file stream pair (already opened with `FsMount`).
 pub type ConnectedSession = (mpsc::Sender<FsRequest>, SessionResponseStream);
 
 /// Async factory that opens a fresh RBEP v1 file stream on reconnect.
-pub type SessionConnector = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<ConnectedSession, String>> + Send>> + Send + Sync>;
+pub type SessionConnector = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = crate::Result<ConnectedSession>> + Send>> + Send + Sync>;
 
 /// Multiplexed async RPC client for an RBEP v1 file stream, with optional
 /// transparent reconnection across transient disconnects.
-#[must_use = "dropping an FsRpcClient cancels the underlying RBEP file session"]
-pub struct FsRpcClient {
+#[must_use = "dropping an FsClient cancels the underlying RBEP file session"]
+pub struct FsClient {
   state_tx: watch::Sender<StreamState>,
   state_rx: watch::Receiver<StreamState>,
   next_id: Arc<AtomicU64>,
@@ -55,27 +57,53 @@ pub struct FsRpcClient {
   reconnectable: bool,
 }
 
-impl Drop for FsRpcClient {
+/// Alias for [`FsClient`].
+pub type FsRpcClient = FsClient;
+
+impl Drop for FsClient {
   fn drop(&mut self) {
     self.cancel.cancel();
   }
 }
 
-impl FsRpcClient {
+impl FsClient {
   /// Reads the initial `id = 0` `FsMounted` handshake frame from `rx` (skipping
   /// any early `FsEvents` frames) and returns `(FsMounted, remaining_stream)`.
   pub async fn read_mounted<S>(rx: S) -> Result<(FsMounted, S), i32>
   where
-    S: Stream<Item = Result<FsResponse, String>> + Unpin,
+    S: Stream<Item = crate::Result<FsResponse>> + Unpin,
   {
     read_mounted_stream(rx).await
+  }
+
+  /// Connects over `transport`, reads the initial `FsMounted` handshake frame,
+  /// and returns `(FsMounted, Arc<FsClient>)`.
+  pub async fn connect<T>(transport: T) -> crate::Result<(FsMounted, Arc<Self>)>
+  where
+    T: FsTransport<FsRequest, FsResponse>,
+  {
+    let (tx, rx) = transport.into_parts();
+    let (mounted, rx) = Self::read_mounted(rx)
+      .await
+      .map_err(|errno| crate::Error::backend(errno, format!("FsMount failed with errno {errno}")))?;
+    Ok((mounted, Self::build(tx, Box::pin(rx), None)))
+  }
+
+  /// Constructs a multiplexed client over a transport whose `FsMounted`
+  /// handshake has already completed.
+  pub fn from_transport<T>(transport: T) -> Arc<Self>
+  where
+    T: FsTransport<FsRequest, FsResponse>,
+  {
+    let (tx, rx) = transport.into_parts();
+    Self::build(tx, Box::pin(rx), None)
   }
 
   /// Constructs a multiplexed client over an outbound request channel and an
   /// inbound `FsResponse` stream, spawning a background demuxer task.
   pub fn from_stream<S>(tx: mpsc::Sender<FsRequest>, rx: S) -> Arc<Self>
   where
-    S: Stream<Item = Result<FsResponse, String>> + Send + 'static,
+    S: Stream<Item = crate::Result<FsResponse>> + Send + 'static,
   {
     Self::build(tx, Box::pin(rx), None)
   }
@@ -88,7 +116,7 @@ impl FsRpcClient {
   /// `reconnect_window`.
   pub fn with_connector<S>(tx: mpsc::Sender<FsRequest>, rx: S, connector: SessionConnector, reconnect_window: Duration) -> Arc<Self>
   where
-    S: Stream<Item = Result<FsResponse, String>> + Send + 'static,
+    S: Stream<Item = crate::Result<FsResponse>> + Send + 'static,
   {
     Self::build(
       tx,
@@ -538,6 +566,32 @@ impl FsRpcClient {
       fs_response::Body::Lock(reply) => reply.range.ok_or(EPROTO),
       _ => Err(EPROTO),
     }
+  }
+
+  /// Reads the entire contents of regular file `ino` into memory, opening and
+  /// releasing a read-only handle automatically.
+  pub async fn read_all(&self, ino: u64) -> crate::Result<Vec<u8>> {
+    let opened = self
+      .open(ino, linux_flags::O_RDONLY, false)
+      .await
+      .map_err(|code| crate::Error::backend(code, format!("open({ino}) failed with errno {code}")))?;
+    let mut buf = Vec::new();
+    let mut offset = 0u64;
+    let read_res = loop {
+      match self.read(ino, opened.fh, offset, DEFAULT_MAX_IO_BYTES).await {
+        Ok(chunk) => {
+          let n = chunk.data.len();
+          buf.extend_from_slice(&chunk.data);
+          offset += n as u64;
+          if chunk.eof || n == 0 {
+            break Ok(buf);
+          }
+        }
+        Err(code) => break Err(crate::Error::backend(code, format!("read({ino}) failed with errno {code}"))),
+      }
+    };
+    let _ = self.release(ino, opened.fh, 0).await;
+    read_res
   }
 
   /// Acquires, modifies, or releases a POSIX byte-range lock.

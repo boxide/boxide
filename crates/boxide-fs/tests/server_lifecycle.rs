@@ -1,21 +1,19 @@
 //! Integration tests for unlinked open files, atomic rename, symlinks,
-//! read-only enforcement, inode `Forget` refcounting, and `serve_stream`.
+//! read-only enforcement, inode `Forget` refcounting, and `HostFs::serve`.
 
 mod common;
 
-use std::collections::HashMap;
-
-use boxide_fs::server::HostFs;
+use boxide_fs::ChannelTransport;
+use boxide_fs::client::FsClient;
+use boxide_fs::server::{HostFs, HostFsBuilder};
 use boxide_fs::wire::{ROOT_INO, errno, linux_flags};
 use boxide_proto::rbep::v1;
 use common::{call, expect_err};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 #[tokio::test]
 async fn open_unlinked_file_read_write_and_atomic_rename_over_open_file() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   // Create and hold an open handle.
   let created = match call(
@@ -209,7 +207,7 @@ async fn open_unlinked_file_read_write_and_atomic_rename_over_open_file() {
 #[tokio::test]
 async fn relative_and_absolute_symlinks() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   for (name, target) in [
     ("rel_link", "../sibling/file.txt"),
@@ -241,7 +239,7 @@ async fn relative_and_absolute_symlinks() {
 #[tokio::test]
 async fn filename_escape_rejected_through_rpc() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   for bad in ["..", ".", "a/b", "evil\0name"] {
     expect_err(
@@ -262,7 +260,7 @@ async fn filename_escape_rejected_through_rpc() {
 async fn read_only_mount_enforces_erofs() {
   let tmp = tempfile::tempdir().unwrap();
   std::fs::write(tmp.path().join("seed.txt"), b"readonly").unwrap();
-  let fs = HostFs::open(tmp.path(), false, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).read_only(true).build().unwrap();
 
   let seed = match call(
     &fs,
@@ -417,7 +415,7 @@ async fn read_only_mount_enforces_erofs() {
 async fn forget_refcounting_evicts_at_zero() {
   let tmp = tempfile::tempdir().unwrap();
   std::fs::write(tmp.path().join("tracked.txt"), b"hi").unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   // Two lookups -> refcount == 2.
   let ino1 = match call(
@@ -527,12 +525,11 @@ async fn forget_refcounting_evicts_at_zero() {
 
 
 #[tokio::test]
-async fn serve_stream_mounts_and_handles_concurrent_requests() {
+async fn serve_mounts_and_handles_concurrent_requests() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path().to_path_buf();
 
-  let (req_tx, req_rx) = mpsc::channel::<Result<v1::FsRequest, String>>(16);
-  let (resp_tx, mut resp_rx) = mpsc::channel::<v1::FsResponse>(16);
+  let (client_transport, server_transport) = ChannelTransport::pair(16);
 
   let mount_req = v1::FsMount {
     root: root.to_string_lossy().into_owned().into_bytes(),
@@ -542,60 +539,30 @@ async fn serve_stream_mounts_and_handles_concurrent_requests() {
   };
 
   let server = tokio::spawn(async move {
-    HostFs::serve_stream(mount_req, ReceiverStream::new(req_rx), resp_tx, |mount| {
-      let mode = v1::FsLockMode::try_from(mount.lock_mode).unwrap_or(v1::FsLockMode::Local);
-      HostFs::open(&root, !mount.read_only, mode)
-    })
-    .await
-    .expect("serve_stream exited cleanly");
+    HostFs::serve(mount_req, server_transport, |mount| HostFsBuilder::from_mount(mount)?.build())
+      .await
+      .expect("serve exited cleanly");
   });
 
-  let mounted = resp_rx.recv().await.unwrap();
-  assert_eq!(mounted.id, 0);
-  assert!(matches!(mounted.body, Some(v1::fs_response::Body::Mounted(_))));
+  let (mounted, client) = FsClient::connect(client_transport).await.unwrap();
+  assert_eq!(mounted.root.unwrap().ino, ROOT_INO);
 
   // Send concurrent WatchControl + StatFs + CreateAndWrite requests.
-  req_tx
-    .send(Ok(v1::FsRequest {
-      id: 2,
-      body: Some(v1::fs_request::Body::WatchControl(v1::FsWatchControl {
-        enabled: true,
-        debounce_ms: 25,
-      })),
-    }))
-    .await
-    .unwrap();
-  req_tx
-    .send(Ok(v1::FsRequest {
-      id: 3,
-      body: Some(v1::fs_request::Body::Statfs(v1::FsStatFs { ino: ROOT_INO })),
-    }))
-    .await
-    .unwrap();
-  req_tx
-    .send(Ok(v1::FsRequest {
-      id: 4,
-      body: Some(v1::fs_request::Body::CreateAndWrite(v1::FsCreateAndWrite {
-        parent: ROOT_INO,
-        name: b"stream.txt".to_vec(),
-        mode: 0o644,
-        data: b"streamed".to_vec(),
-      })),
-    }))
-    .await
-    .unwrap();
-  drop(req_tx);
+  let (ctrl, statfs, created) = tokio::join!(
+    client.watch_control(true, 25),
+    client.statfs(ROOT_INO),
+    client.create_and_write(v1::FsCreateAndWrite {
+      parent: ROOT_INO,
+      name: b"stream.txt".to_vec(),
+      mode: 0o644,
+      data: b"streamed".to_vec(),
+    }),
+  );
+  ctrl.unwrap();
+  assert!(statfs.unwrap().bsize > 0);
+  assert!(created.unwrap().attr.is_some());
 
-  let mut replies = HashMap::new();
-  while let Some(r) = resp_rx.recv().await {
-    if r.id != 0 {
-      replies.insert(r.id, r.body.unwrap());
-    }
-  }
+  drop(client);
   server.await.unwrap();
-
-  assert!(matches!(replies.get(&2), Some(v1::fs_response::Body::Ok(_))));
-  assert!(matches!(replies.get(&3), Some(v1::fs_response::Body::Statfs(_))));
-  assert!(matches!(replies.get(&4), Some(v1::fs_response::Body::Entry(_))));
 }
 

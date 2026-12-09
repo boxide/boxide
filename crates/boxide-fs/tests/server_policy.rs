@@ -5,7 +5,7 @@ mod common;
 
 use std::fs;
 
-use boxide_fs::server::{HostFs, PathPolicy};
+use boxide_fs::server::{HostFs, HostFsBuilder, PathPolicy};
 use boxide_fs::wire::{ROOT_INO, errno, linux_flags};
 use boxide_fs::{ConfinementError, RootConfinement};
 use boxide_proto::rbep::v1;
@@ -37,17 +37,18 @@ async fn host_fs_path_policy_enforces_excludes_symlinks_and_read_only() {
     lock_mode: v1::FsLockMode::Local as i32,
     ..Default::default()
   };
-  let policy = PathPolicy::new(
-    tmp.path(),
-    vec![
+  let policy = PathPolicy::builder()
+    .root(tmp.path())
+    .exclude([
       tmp.path().join("alice/.ssh").to_string_lossy().into_owned(),
       tmp.path().join("alice/.claude").to_string_lossy().into_owned(),
       tmp.path().join("alice/.claude.json").to_string_lossy().into_owned(),
       "**/.env.production".into(),
-    ],
-    vec![tmp.path().join("readonly").to_string_lossy().into_owned()],
-  );
-  let fs = HostFs::open_mount_with_policy(&mount, Some(policy)).unwrap();
+    ])
+    .read_only([tmp.path().join("readonly").to_string_lossy().into_owned()])
+    .build()
+    .unwrap();
+  let fs = HostFsBuilder::from_mount(&mount).unwrap().policy(policy).build().unwrap();
 
   let alice = match call(
     &fs,
@@ -209,8 +210,8 @@ async fn host_fs_path_policy_enforces_excludes_symlinks_and_read_only() {
 async fn policy_fails_closed_for_unknown_or_forgotten_inode() {
   let dir = TempDir::new().unwrap();
   fs::write(dir.path().join("visible.txt"), b"ok").unwrap();
-  let policy = PathPolicy::new(dir.path(), vec!["secret.txt".into()], Vec::new());
-  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+  let policy = PathPolicy::builder().exclude(["secret.txt"]).build().unwrap();
+  let host_fs = HostFs::builder(dir.path()).policy(policy).build().unwrap();
 
   // Unknown inode (never looked up) must fail closed with ENOENT when policy is active.
   let resp = call(
@@ -257,8 +258,8 @@ async fn policy_preserves_hardlink_readonly_enforcement_after_unlinking_sibling(
   fs::write(dir.path().join("ro/locked.txt"), b"immutable").unwrap();
   fs::hard_link(dir.path().join("ro/locked.txt"), dir.path().join("alias.txt")).unwrap();
 
-  let policy = PathPolicy::new(dir.path(), Vec::new(), vec!["ro".into()]);
-  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+  let policy = PathPolicy::builder().read_only(["ro"]).build().unwrap();
+  let host_fs = HostFs::builder(dir.path()).policy(policy).build().unwrap();
 
   // Look up both hardlinks so the inode tracks both `alias.txt` and `ro/locked.txt`.
   let alias_ino = match call(
@@ -354,8 +355,12 @@ async fn policy_blocks_uppercase_ssh_and_env_on_case_insensitive_policy() {
   fs::write(dir.path().join(".ssh/id_ed25519"), b"private").unwrap();
   fs::write(dir.path().join(".env.production"), b"SECRET=1").unwrap();
 
-  let policy = PathPolicy::new(dir.path(), vec![".ssh".into(), "**/.env.production".into()], Vec::new()).with_case_insensitive(true);
-  let host_fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+  let policy = PathPolicy::builder()
+    .exclude([".ssh", "**/.env.production"])
+    .case_insensitive(true)
+    .build()
+    .unwrap();
+  let host_fs = HostFs::builder(dir.path()).policy(policy).build().unwrap();
 
   let ssh_resp = call(
     &host_fs,
@@ -386,7 +391,7 @@ fn resolve_relative_rejects_absolute_path_across_multi_root_confinement() {
   fs::write(&other_file, b"from root b").unwrap();
 
   let confinement = RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
-  let host_fs = HostFs::with_confinement(confinement, root_a.path(), false).unwrap();
+  let host_fs = HostFs::builder(root_a.path()).confinement(confinement).read_only(false).build().unwrap();
 
   // Even though `other_file` is inside `root_b` (allowed by confinement),
   // `resolve_relative` must reject absolute paths so it cannot escape `root_a`.

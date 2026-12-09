@@ -865,7 +865,7 @@ async fn deep_plugin_path_survives_workspace_exec_without_wan_rpc_storm() {
   let plugin_cache = MetadataCache::new(256, 256, true);
 
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(32);
-  let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(32);
+  let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(32);
   let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
 
   // Mock remote executor serving a 9-level plugin path with simulated 10ms WAN RTT.
@@ -966,7 +966,7 @@ async fn deep_plugin_path_survives_workspace_exec_without_wan_rpc_storm() {
 #[tokio::test]
 async fn bidirectional_fs_event_batch_invalidates_only_changed_file_and_fences_stale_rpcs() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(16);
-  let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(16);
+  let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(16);
   let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
   let cache = Arc::new(MetadataCache::new(64, 64, false));
 

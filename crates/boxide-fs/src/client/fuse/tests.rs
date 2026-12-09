@@ -8,14 +8,14 @@ use boxide_proto::rbep::v1::{FsAttr, FsCreated, FsFileType, FsLockMode, FsOpened
 use bytes::Bytes;
 use fuser::{FopenFlags, OpenFlags};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
+use super::BoxideFs;
 use super::mount::target;
-use super::{BoxideFs, mount_with_stream};
-use crate::client::MountConfig;
+use crate::client::MountOptions;
 use crate::client::cache::inode_ledger::InodeLedger;
 use crate::client::cache::small_file::SmallFileCache;
-use crate::client::rpc::FsRpcClient;
+use crate::client::rpc::FsClient;
+use crate::transport::ChannelTransport;
 
 fn current_uid_gid() -> (u32, u32) {
   unsafe { (libc::geteuid(), libc::getegid()) }
@@ -91,7 +91,7 @@ fn directory_fast_path_accepts_existing_dir_and_symlink_and_rejects_file() {
 #[tokio::test]
 async fn open_and_create_do_not_forward_posix_o_flags_as_fopen_flags() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(8);
-  let (resp_tx, resp_rx) = mpsc::channel::<std::result::Result<FsResponse, String>>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<FsResponse>(8);
 
   let server = tokio::spawn(async move {
     let posix_flags = (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) as u32;
@@ -127,16 +127,16 @@ async fn open_and_create_do_not_forward_posix_o_flags_as_fopen_flags() {
         _ => continue,
       };
       let _ = resp_tx
-        .send(Ok(FsResponse {
+        .send(FsResponse {
           id: req.id,
           body: Some(body),
-        }))
+        })
         .await;
     }
   });
 
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
-  let config = MountConfig::new("/tmp/mnt", "build", "/src", true, 1000, 1000);
+  let client = FsClient::from_transport(ChannelTransport::new(req_tx, resp_rx));
+  let config = MountOptions::new("/tmp/mnt").executor("build").source("/src").owner(1000, 1000);
   let mut fs = BoxideFs::new(client, config);
 
   let created = fs
@@ -180,22 +180,14 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
 
   let rpc_count = Arc::new(AtomicU64::new(0));
   let (client_req_tx, mut client_req_rx) = mpsc::channel::<FsRequest>(128);
-  let (server_req_tx, server_req_rx) = mpsc::channel::<std::result::Result<FsRequest, String>>(128);
-  let (raw_resp_tx, mut raw_resp_rx) = mpsc::channel::<FsResponse>(128);
-  let (client_resp_tx, client_resp_rx) = mpsc::channel::<std::result::Result<FsResponse, String>>(128);
+  let (server_req_tx, server_req_rx) = mpsc::channel::<FsRequest>(128);
+  let (server_resp_tx, client_resp_rx) = mpsc::channel::<FsResponse>(128);
 
   let rpc_count_fwd = Arc::clone(&rpc_count);
   let forwarder = tokio::spawn(async move {
     while let Some(req) = client_req_rx.recv().await {
       rpc_count_fwd.fetch_add(1, Ordering::Relaxed);
-      if server_req_tx.send(Ok(req)).await.is_err() {
-        break;
-      }
-    }
-  });
-  let resp_forwarder = tokio::spawn(async move {
-    while let Some(resp) = raw_resp_rx.recv().await {
-      if client_resp_tx.send(Ok(resp)).await.is_err() {
+      if server_req_tx.send(req).await.is_err() {
         break;
       }
     }
@@ -207,14 +199,19 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
     lock_mode: FsLockMode::Local as i32,
     ..Default::default()
   };
+  let server_transport = ChannelTransport::new(server_resp_tx, server_req_rx);
+  let client_transport = ChannelTransport::new(client_req_tx, client_resp_rx);
   let server = tokio::spawn(async move {
-    crate::server::HostFs::serve_stream(mount_req, ReceiverStream::new(server_req_rx), raw_resp_tx, crate::server::HostFs::open_mount).await
+    crate::server::HostFs::serve(mount_req, server_transport, crate::server::HostFs::open_mount).await
   });
 
   let (uid, gid) = current_uid_gid();
-  let config =
-    MountConfig::new(mnt_dir.path().to_string_lossy().into_owned(), "local", host_dir.path().to_string_lossy().into_owned(), true, uid, gid);
-  let guard = mount_with_stream(client_req_tx, ReceiverStream::new(client_resp_rx), config)
+  let config = MountOptions::new(mnt_dir.path().to_string_lossy().into_owned())
+    .executor("local")
+    .source(host_dir.path().to_string_lossy().into_owned())
+    .owner(uid, gid);
+  let guard = config
+    .mount_fuse(client_transport)
     .await
     .expect("live FUSE mount should succeed once /dev/fuse is accessible");
 
@@ -336,8 +333,7 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
 
   guard.unmount().await.expect("unmount");
   forwarder.abort();
-  resp_forwarder.abort();
-  server.await.expect("serve_stream task panicked").expect("serve_stream exited cleanly");
+  server.await.expect("serve task panicked").expect("serve exited cleanly");
 }
 
 /// Empirical repro for F3: `InodeLedger` decouples kernel `nlookup` from
@@ -406,26 +402,29 @@ async fn repro_f10_small_file_cache_clear_preserves_open_handles() {
 #[tokio::test]
 async fn repro_f18_remote_lock_handles_local_fh_without_ebadf() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(8);
-  let (resp_tx, resp_rx) = mpsc::channel::<std::result::Result<FsResponse, String>>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<FsResponse>(8);
   let server = tokio::spawn(async move {
     while let Some(req) = req_rx.recv().await {
       if let Some(fs_request::Body::Open(_)) = req.body {
         let _ = resp_tx
-          .send(Ok(FsResponse {
+          .send(FsResponse {
             id: req.id,
             body: Some(fs_response::Body::Opened(FsOpened {
               fh: 77,
               open_flags: 0,
             })),
-          }))
+          })
           .await;
       }
     }
   });
 
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
-  let mut config = MountConfig::new("/tmp/mnt", "build", "/src", true, 1000, 1000);
-  config.lock_mode = FsLockMode::Remote;
+  let client = FsClient::from_transport(ChannelTransport::new(req_tx, resp_rx));
+  let config = MountOptions::new("/tmp/mnt")
+    .executor("build")
+    .source("/src")
+    .owner(1000, 1000)
+    .lock_mode(FsLockMode::Remote);
   let fs = BoxideFs::new(client, config);
 
   // Seed small_files cache for inode 5.

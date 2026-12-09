@@ -10,7 +10,7 @@ use common::{call, expect_err};
 #[tokio::test]
 async fn byte_range_lock_conflict_detection() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Remote).unwrap();
+  let fs = HostFs::builder(tmp.path()).lock_mode(v1::FsLockMode::Remote).build().unwrap();
 
   let entry = match call(
     &fs,

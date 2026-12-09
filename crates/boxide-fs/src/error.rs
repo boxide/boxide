@@ -84,7 +84,25 @@ impl Error {
     }
   }
 
+  /// Convert this error into a wire `rbep.v1.FsError` without consuming `self`.
+  pub(crate) fn to_fs_error(&self) -> v1::FsError {
+    match self {
+      Self::Backend {
+        errno: code,
+        message,
+      } => v1::FsError {
+        errno: *code,
+        message: message.clone(),
+      },
+      other => v1::FsError {
+        errno: other.wire_errno(),
+        message: other.to_string(),
+      },
+    }
+  }
+
   /// Convert this error into a wire `rbep.v1.FsError`.
+  #[allow(dead_code)]
   pub(crate) fn into_fs_error(self) -> v1::FsError {
     match self {
       Self::Backend {

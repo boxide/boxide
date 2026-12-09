@@ -213,15 +213,16 @@ pub(super) fn query_handle_id_and_attr(handle: &OwnedHandle, ino: u64) -> Result
 pub(super) fn final_path_or_fallback(handle: &OwnedHandle, fallback: &Path) -> PathBuf {
   let len = unsafe { GetFinalPathNameByHandleW(handle.raw(), std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED) };
   if len == 0 {
-    return fallback.to_path_buf();
+    return dunce::simplified(fallback).to_path_buf();
   }
   let mut buf = vec![0u16; len as usize];
   let written = unsafe { GetFinalPathNameByHandleW(handle.raw(), buf.as_mut_ptr(), len, FILE_NAME_NORMALIZED) };
   if written == 0 || written >= len {
-    return fallback.to_path_buf();
+    return dunce::simplified(fallback).to_path_buf();
   }
   buf.truncate(written as usize);
-  PathBuf::from(OsString::from_wide(&buf))
+  let raw = PathBuf::from(OsString::from_wide(&buf));
+  dunce::simplified(&raw).to_path_buf()
 }
 
 pub(super) fn write_all_at(handle: &OwnedHandle, mut data: &[u8], mut offset: u64) -> Result<usize, v1::FsError> {

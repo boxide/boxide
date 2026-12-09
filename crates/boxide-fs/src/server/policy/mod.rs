@@ -13,7 +13,94 @@ pub(crate) use inode_paths::{InodePaths, join_rel};
 
 use std::path::{Path, PathBuf};
 
-use glob::{expand_rule, home_dir, is_absolute_rule, join_abs, match_abs_rule, match_rel_rule, normalize_abs, normalize_lexically};
+use glob::{CompiledRules, expand_rule, home_dir, join_abs, normalize_abs, normalize_lexically};
+
+/// Fluent builder for constructing a compiled [`PathPolicy`].
+#[derive(Debug, Default, Clone)]
+#[must_use = "call `.build()` to compile the PathPolicy"]
+pub struct PathPolicyBuilder {
+  mount_root: Option<PathBuf>,
+  exclude: Vec<String>,
+  read_only: Vec<String>,
+  case_insensitive: bool,
+}
+
+impl PathPolicyBuilder {
+  /// Anchor absolute rules against `mount_root`.
+  ///
+  /// When omitted, [`super::HostFsBuilder::build`] automatically anchors the
+  /// policy to the mount's host root.
+  pub fn root(mut self, mount_root: impl AsRef<Path>) -> Self {
+    self.mount_root = Some(mount_root.as_ref().to_path_buf());
+    self
+  }
+
+  /// Append glob or path patterns to hide from lookup, directory listings,
+  /// prefetch, and symlink resolution.
+  pub fn exclude<I, S>(mut self, patterns: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+  {
+    self.exclude.extend(patterns.into_iter().map(Into::into));
+    self
+  }
+
+  /// Append glob or path patterns that reject mutating operations with `EROFS`.
+  pub fn read_only<I, S>(mut self, patterns: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+  {
+    self.read_only.extend(patterns.into_iter().map(Into::into));
+    self
+  }
+
+  /// Configure whether path and glob comparisons match case-insensitively
+  /// (enabled automatically by [`super::HostFs`] on case-insensitive filesystems).
+  pub fn case_insensitive(mut self, case_insensitive: bool) -> Self {
+    self.case_insensitive = case_insensitive;
+    self
+  }
+
+  /// Compile all glob patterns into a [`PathPolicy`].
+  pub fn build(self) -> crate::Result<PathPolicy> {
+    let roots = self.mount_root.as_deref().map(resolve_policy_roots).unwrap_or_default();
+    let home = home_dir();
+    let normalize_rules = |rules: Vec<String>| -> Vec<String> {
+      rules
+        .into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .map(|r| expand_rule(&r, &home))
+        .collect()
+    };
+    let exclude_raw = normalize_rules(self.exclude);
+    let read_only_raw = normalize_rules(self.read_only);
+    let exclude = CompiledRules::compile(&exclude_raw, self.case_insensitive)?;
+    let read_only = CompiledRules::compile(&read_only_raw, self.case_insensitive)?;
+    Ok(PathPolicy {
+      roots,
+      exclude_raw,
+      read_only_raw,
+      exclude,
+      read_only,
+      case_insensitive: self.case_insensitive,
+    })
+  }
+}
+
+fn resolve_policy_roots(mount_root: &Path) -> Vec<String> {
+  let raw = normalize_abs(&mount_root.to_string_lossy());
+  let mut roots = vec![raw.clone()];
+  if let Ok(canon) = dunce::canonicalize(mount_root) {
+    let canon_str = normalize_abs(&canon.to_string_lossy());
+    if canon_str != raw {
+      roots.push(canon_str);
+    }
+  }
+  roots
+}
 
 /// Compiled exclude and read-only path rules anchored at a mount's host root.
 #[derive(Debug, Clone)]
@@ -21,40 +108,36 @@ pub struct PathPolicy {
   /// Normalized mount roots: the raw path as requested and (when different,
   /// e.g. macOS `/tmp` -> `/private/tmp`) its canonicalized form.
   roots: Vec<String>,
-  exclude: Vec<String>,
-  read_only: Vec<String>,
+  exclude_raw: Vec<String>,
+  read_only_raw: Vec<String>,
+  exclude: CompiledRules,
+  read_only: CompiledRules,
   case_insensitive: bool,
 }
 
 impl PathPolicy {
-  /// Builds a `PathPolicy` for `mount_root`. Patterns starting with `~` are
-  /// expanded against the current user's home directory when known.
-  pub fn new(mount_root: &Path, exclude: Vec<String>, read_only: Vec<String>) -> Self {
-    let raw = normalize_abs(&mount_root.to_string_lossy());
-    let mut roots = vec![raw.clone()];
-    if let Ok(canon) = std::fs::canonicalize(mount_root) {
-      let canon_str = normalize_abs(&canon.to_string_lossy());
-      if canon_str != raw {
-        roots.push(canon_str);
-      }
-    }
-    let home = home_dir();
-    let normalize_rules = |rules: Vec<String>| -> Vec<String> {
-      rules.into_iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).map(|r| expand_rule(&r, &home)).collect()
-    };
-    Self {
-      roots,
-      exclude: normalize_rules(exclude),
-      read_only: normalize_rules(read_only),
-      case_insensitive: false,
-    }
+  /// Start building a [`PathPolicy`].
+  pub fn builder() -> PathPolicyBuilder {
+    PathPolicyBuilder::default()
   }
 
-  /// Configure whether path and glob comparisons match case-insensitively
-  /// (enabled automatically by `HostFs` on case-insensitive filesystems).
-  pub fn with_case_insensitive(mut self, case_insensitive: bool) -> Self {
-    self.case_insensitive = case_insensitive;
+  /// Anchor this policy to `mount_root` when no root was set explicitly.
+  pub(crate) fn anchor_root(mut self, mount_root: &Path) -> Self {
+    if self.roots.is_empty() {
+      self.roots = resolve_policy_roots(mount_root);
+    }
     self
+  }
+
+  /// Recompile this policy with case-insensitive matching if needed.
+  pub(crate) fn with_case_insensitive(mut self, case_insensitive: bool) -> crate::Result<Self> {
+    if self.case_insensitive == case_insensitive {
+      return Ok(self);
+    }
+    self.exclude = CompiledRules::compile(&self.exclude_raw, case_insensitive)?;
+    self.read_only = CompiledRules::compile(&self.read_only_raw, case_insensitive)?;
+    self.case_insensitive = case_insensitive;
+    Ok(self)
   }
 
   /// True when neither `exclude` nor `read_only` rules are configured.
@@ -80,10 +163,8 @@ impl PathPolicy {
       return false;
     }
     let abs = normalize_abs(&abs_path.to_string_lossy());
-    for rule in &self.exclude {
-      if match_abs_rule(rule, &abs, self.case_insensitive) {
-        return true;
-      }
+    if self.exclude.matches_abs(&abs) {
+      return true;
     }
     // Also check relative rules when `abs` lies inside one of our mount roots.
     let abs_cmp = if self.case_insensitive {
@@ -105,7 +186,7 @@ impl PathPolicy {
         abs_cmp.strip_prefix(&format!("{root_cmp}/"))
       };
       if let Some(rel) = rel
-        && self.exclude.iter().any(|rule| !is_absolute_rule(rule) && match_rel_rule(rule, rel, self.case_insensitive))
+        && self.exclude.matches_rel(rel)
       {
         return true;
       }
@@ -125,7 +206,7 @@ impl PathPolicy {
       if self.is_excluded_absolute(target_path) {
         return true;
       }
-      if let Ok(canon) = std::fs::canonicalize(target_path)
+      if let Ok(canon) = dunce::canonicalize(target_path)
         && self.is_excluded_absolute(&canon)
       {
         return true;
@@ -145,7 +226,7 @@ impl PathPolicy {
       if self.is_excluded_absolute(&joined) {
         return true;
       }
-      if let Ok(canon) = std::fs::canonicalize(&joined)
+      if let Ok(canon) = dunce::canonicalize(&joined)
         && self.is_excluded_absolute(&canon)
       {
         return true;
@@ -154,20 +235,17 @@ impl PathPolicy {
     false
   }
 
-  fn matches_any(&self, rules: &[String], rel_path: &str) -> bool {
+  fn matches_any(&self, rules: &CompiledRules, rel_path: &str) -> bool {
     if rules.is_empty() {
       return false;
     }
     let rel = rel_path.trim_matches('/');
-    for rule in rules {
-      if is_absolute_rule(rule) {
-        for root in &self.roots {
-          let abs = join_abs(root, rel);
-          if match_abs_rule(rule, &abs, self.case_insensitive) {
-            return true;
-          }
-        }
-      } else if match_rel_rule(rule, rel, self.case_insensitive) {
+    if rules.matches_rel(rel) {
+      return true;
+    }
+    for root in &self.roots {
+      let abs = join_abs(root, rel);
+      if rules.matches_abs(&abs) {
         return true;
       }
     }
@@ -175,24 +253,24 @@ impl PathPolicy {
   }
 }
 
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
   #[test]
   fn policy_matches_absolute_relative_and_subtrees() {
-    let policy = PathPolicy::new(
-      Path::new("/Users"),
-      vec![
-        "/Users/alice/.ssh".into(),
-        "/Users/alice/.claude".into(),
-        "/Users/alice/.claude.json".into(),
-        "**/.env.production".into(),
-        "Library/Caches".into(),
-      ],
-      vec!["/Users/alice/readonly".into()],
-    );
+    let policy = PathPolicy::builder()
+      .root("/Users")
+      .exclude([
+        "/Users/alice/.ssh",
+        "/Users/alice/.claude",
+        "/Users/alice/.claude.json",
+        "**/.env.production",
+        "Library/Caches",
+      ])
+      .read_only(["/Users/alice/readonly"])
+      .build()
+      .unwrap();
 
     assert!(policy.is_excluded("alice/.ssh"));
     assert!(policy.is_excluded("alice/.ssh/id_ed25519"));
@@ -211,14 +289,12 @@ mod tests {
 
   #[test]
   fn windows_drive_paths_are_absolute_rules() {
-    let policy = PathPolicy::new(
-      Path::new(r"C:\Users"),
-      vec![
-        r"C:\Users\alice\.ssh".into(),
-        "C:/Users/alice/.claude.json".into(),
-      ],
-      vec![r"C:\Users\alice\readonly\".into()],
-    );
+    let policy = PathPolicy::builder()
+      .root(r"C:\Users")
+      .exclude([r"C:\Users\alice\.ssh", "C:/Users/alice/.claude.json"])
+      .read_only([r"C:\Users\alice\readonly\"])
+      .build()
+      .unwrap();
     assert!(policy.is_excluded("alice/.ssh"));
     assert!(policy.is_excluded("alice/.ssh/id_ed25519"));
     assert!(policy.is_excluded("alice/.claude.json"));
@@ -229,7 +305,7 @@ mod tests {
 
   #[test]
   fn policy_catches_absolute_and_relative_symlinks_into_excluded_trees() {
-    let policy = PathPolicy::new(Path::new("/Users"), vec!["/Users/alice/.ssh".into()], Vec::new());
+    let policy = PathPolicy::builder().root("/Users").exclude(["/Users/alice/.ssh"]).build().unwrap();
 
     assert!(policy.symlink_targets_excluded("alice/repo/leak", "/Users/alice/.ssh/id_rsa"));
     assert!(policy.symlink_targets_excluded("alice/repo/leak", "../.ssh/id_rsa"));
@@ -238,16 +314,13 @@ mod tests {
 
   #[test]
   fn case_insensitive_policy_blocks_mixed_case_excludes_and_readonly() {
-    let policy = PathPolicy::new(
-      Path::new("/Users"),
-      vec![
-        ".ssh".into(),
-        "**/.env.production".into(),
-        "/Users/alice/.aws".into(),
-      ],
-      vec!["readonly".into()],
-    )
-    .with_case_insensitive(true);
+    let policy = PathPolicy::builder()
+      .root("/Users")
+      .exclude([".ssh", "**/.env.production", "/Users/alice/.aws"])
+      .read_only(["readonly"])
+      .case_insensitive(true)
+      .build()
+      .unwrap();
 
     assert!(policy.is_excluded(".SSH"));
     assert!(policy.is_excluded(".SSH/ID_ED25519"));
@@ -256,6 +329,12 @@ mod tests {
     assert!(policy.is_read_only("READONLY/config.toml"));
     assert!(policy.symlink_targets_excluded("repo/leak", "/USERS/ALICE/.SSH/id_rsa"));
     assert!(!policy.is_excluded("repo/src/main.rs"));
+  }
+
+  #[test]
+  fn invalid_glob_returns_invalid_input_error() {
+    let err = PathPolicy::builder().exclude(["[unclosed"]).build().unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
   }
 
   #[test]

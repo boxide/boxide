@@ -1,4 +1,4 @@
-//! Linux FUSE3 [`fuser::Filesystem`] implementation backed by [`FsRpcClient`].
+//! Linux FUSE3 [`fuser::Filesystem`] implementation backed by [`FsClient`].
 //!
 //! Uses `fuser` 0.19 as the kernel ABI and [`Notifier`] layer while dispatching
 //! every filesystem request asynchronously onto the Tokio runtime so the
@@ -14,11 +14,11 @@ mod prefetch;
 mod tests;
 
 pub(crate) use mount::detach;
-pub use mount::{MountGuard, mount_with_stream, spawn_mount};
+pub use mount::{MountGuard, spawn_mount};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -33,8 +33,8 @@ use tokio::sync::Notify;
 use self::attr::{CreateReply, DirItem, EntryReply, LockInfo, OpenReply, StatFsInfo, time_or_now_to_unix, to_fuser_errno};
 use self::bridge::{posix_lock_type_to_proto, proto_lock_type_to_posix};
 use self::prefetch::spawn_metadata_prefetch;
-use self::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, RenameOutcome};
-use crate::client::MountConfig;
+use self::hybrid_tmp::{HybridTmpOverlay, LocalAttr, RenameOutcome};
+use crate::client::MountOptions;
 use crate::client::cache::dir::{DirCache, PrefetchGate};
 use crate::client::cache::inode_ledger::InodeLedger;
 use crate::client::cache::meta::{DEFAULT_ATTR_CAPACITY, DEFAULT_LOOKUP_CAPACITY, MetadataCache};
@@ -43,7 +43,7 @@ use crate::client::cache::prefetch::Prefetcher;
 use crate::client::cache::small_file::{SMALL_FILE_CACHE_MAX_BYTES, SmallFileCache};
 use crate::client::cache::write_behind::WriteBehind;
 use crate::client::exec_epoch::{EXEC_EPOCH_PATH, ExecEpochCursor};
-use crate::client::rpc::FsRpcClient;
+use crate::client::rpc::FsClient;
 use crate::lock_table::LockTable;
 use crate::sync::lock;
 use crate::wire::{errno, linux_flags, mode_bits};
@@ -61,15 +61,15 @@ const CONGESTION_THRESHOLD: u16 = 48;
 /// Maximum cached symlink targets per mount.
 const READLINK_CACHE_MAX_ENTRIES: usize = 8192;
 
-/// Async FUSE3 filesystem state backed by an [`FsRpcClient`] session.
+/// Async FUSE3 filesystem state backed by an [`FsClient`] session.
 pub struct BoxideFs {
-  client: Arc<FsRpcClient>,
-  config: MountConfig,
+  client: Arc<FsClient>,
+  config: MountOptions,
   last_epoch: AtomicU64,
   exec_epoch: ExecEpochCursor,
   neg_cache: Arc<NegativeCache>,
-  prefetcher: Arc<Prefetcher<FsRpcClient>>,
-  write_behind: WriteBehind<FsRpcClient>,
+  prefetcher: Arc<Prefetcher<FsClient>>,
+  write_behind: WriteBehind<FsClient>,
   dir_cache: Arc<DirCache>,
   small_files: Arc<SmallFileCache>,
   meta_cache: Arc<MetadataCache>,
@@ -85,19 +85,23 @@ pub struct BoxideFs {
 }
 
 impl BoxideFs {
-  /// Constructs a [`BoxideFs`] instance from an already-mounted [`FsRpcClient`].
-  pub fn new(client: Arc<FsRpcClient>, config: MountConfig) -> Self {
+  /// Constructs a [`BoxideFs`] instance from an already-mounted [`FsClient`].
+  pub fn new(client: Arc<FsClient>, config: MountOptions) -> Self {
     let last_epoch = AtomicU64::new(client.session_epoch());
     let exec_epoch =
       ExecEpochCursor::with_source(EXEC_EPOCH_PATH, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
-    let prefetcher = Arc::new(Prefetcher::with_max_request_size(Arc::clone(&client), config.max_io_bytes as usize));
+    let prefetcher = Arc::new(Prefetcher::with_max_request_size(Arc::clone(&client), config.cache.max_io_bytes as usize));
     let write_behind = WriteBehind::new(Arc::clone(&client));
-    let neg_cache = Arc::new(NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.entry_ttl, config.case_insensitive));
+    let neg_cache = Arc::new(NegativeCache::with_case_sensitivity(
+      DEFAULT_CAPACITY,
+      config.cache.negative_ttl,
+      config.case_insensitive,
+    ));
     let meta_cache = Arc::new(MetadataCache::new(DEFAULT_LOOKUP_CAPACITY, DEFAULT_ATTR_CAPACITY, config.case_insensitive));
-    let hybrid_tmp = config.hybrid_tmp.then(|| {
-      let backing_dir = config.hybrid_tmp_dir.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_BACKING_DIR));
-      HybridTmpOverlay::new(backing_dir, config.uid, config.gid)
-    });
+    let hybrid_tmp = config
+      .hybrid_tmp
+      .as_ref()
+      .map(|backing_dir| HybridTmpOverlay::new(backing_dir.clone(), config.uid, config.gid));
     Self {
       client,
       config,
@@ -186,7 +190,7 @@ impl BoxideFs {
     self.sync_epoch().await;
     let session_epoch = self.client.session_epoch();
     let entries =
-      self.dir_cache.load_entries(&self.client, &self.ledger, parent, self.config.case_insensitive, self.config.entry_ttl).await?;
+      self.dir_cache.load_entries(&self.client, &self.ledger, parent, self.config.case_insensitive, self.config.cache.entry_ttl).await?;
     let local_children = self.hybrid_tmp.as_ref().map(|h| h.local_children(parent)).unwrap_or_default();
     let local_names: HashSet<&str> = local_children.iter().map(|c| c.name.as_str()).collect();
     let max_remote_offset = entries.iter().map(|e| e.offset).max().unwrap_or(0);
@@ -341,7 +345,7 @@ impl BoxideFs {
       match hybrid.lookup(parent, &name) {
         Ok(Some(attr)) => {
           return Ok(EntryReply {
-            ttl: self.config.entry_ttl,
+            ttl: self.config.cache.entry_ttl,
             attr: self.local_to_file_attr(&attr),
             generation: 0,
             session_epoch: 0,
@@ -352,7 +356,7 @@ impl BoxideFs {
       }
     }
     if self.neg_cache.contains(parent, &name)
-      || self.dir_cache.definitely_missing(parent, &name, self.config.case_insensitive, self.config.entry_ttl).await
+      || self.dir_cache.definitely_missing(parent, &name, self.config.case_insensitive, self.config.cache.entry_ttl).await
     {
       return Err(errno::ENOENT);
     }
@@ -361,7 +365,7 @@ impl BoxideFs {
     let fetch_epoch = self.client.session_epoch();
     let res = self
       .meta_cache
-      .lookup_or_fetch(parent, &name, self.config.entry_ttl, || async move {
+      .lookup_or_fetch(parent, &name, self.config.cache.entry_ttl, || async move {
         let entry = self.client.lookup(parent, lookup_name).await?;
         if let Some(attr) = entry.attr.as_ref() {
           self.record_server_ref_and_shed(fetch_epoch, attr.ino).await;
@@ -382,14 +386,14 @@ impl BoxideFs {
           let fresh_epoch = self.client.session_epoch();
           self.record_server_ref_and_shed(fresh_epoch, fresh_attr.ino).await;
           return Ok(EntryReply {
-            ttl: self.config.entry_ttl,
+            ttl: self.config.cache.entry_ttl,
             attr: self.to_file_attr(&fresh_attr),
             generation: fresh.generation,
             session_epoch: fresh_epoch,
           });
         }
         Ok(EntryReply {
-          ttl: self.config.entry_ttl,
+          ttl: self.config.cache.entry_ttl,
           attr: self.to_file_attr(&attr),
           generation: entry.generation,
           session_epoch: current_epoch,
@@ -409,7 +413,7 @@ impl BoxideFs {
       && let Some(hybrid) = &self.hybrid_tmp
     {
       let attr = hybrid.getattr(inode)?;
-      return Ok((self.config.attr_ttl, self.local_to_file_attr(&attr)));
+      return Ok((self.config.cache.attr_ttl, self.local_to_file_attr(&attr)));
     }
     self.sync_epoch().await;
     let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h) && !HybridTmpOverlay::is_local_fh(h));
@@ -428,9 +432,9 @@ impl BoxideFs {
       self.meta_cache.insert_attr(attr);
       attr
     } else {
-      self.meta_cache.getattr_or_fetch(inode, self.config.attr_ttl, || async move { self.client.getattr(inode, remote_fh).await }).await?
+      self.meta_cache.getattr_or_fetch(inode, self.config.cache.attr_ttl, || async move { self.client.getattr(inode, remote_fh).await }).await?
     };
-    Ok((self.config.attr_ttl, self.to_file_attr(&attr)))
+    Ok((self.config.cache.attr_ttl, self.to_file_attr(&attr)))
   }
 
   async fn do_setattr(
@@ -448,7 +452,7 @@ impl BoxideFs {
       && let Some(hybrid) = &self.hybrid_tmp
     {
       let attr = hybrid.setattr(inode, mode, size, atime, mtime)?;
-      return Ok((self.config.attr_ttl, self.local_to_file_attr(&attr)));
+      return Ok((self.config.cache.attr_ttl, self.local_to_file_attr(&attr)));
     }
     let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h) && !HybridTmpOverlay::is_local_fh(h));
     self.meta_cache.invalidate_inode(inode);
@@ -476,7 +480,7 @@ impl BoxideFs {
     };
     let attr = self.client.setattr(req).await?;
     self.meta_cache.insert_attr(attr);
-    Ok((self.config.attr_ttl, self.to_file_attr(&attr)))
+    Ok((self.config.cache.attr_ttl, self.to_file_attr(&attr)))
   }
 
   async fn do_open(&self, inode: u64, flags: OpenFlags) -> FsResult<OpenReply> {
@@ -498,11 +502,11 @@ impl BoxideFs {
     };
     // In `FsLockMode::Remote`, every open must allocate a real server `fh` so
     // POSIX `fcntl` locks on read-only handles can be forwarded to the host.
-    if is_readonly && self.config.lock_mode != FsLockMode::Remote {
+    if self.config.cache.small_file_cache && is_readonly && self.config.lock_mode != FsLockMode::Remote {
       let small_file_ttl = if self.config.writable && !self.config.watch_supported {
-        Duration::from_secs(5).min(self.config.attr_ttl)
+        Duration::from_secs(5).min(self.config.cache.attr_ttl)
       } else {
-        self.config.attr_ttl
+        self.config.cache.attr_ttl
       };
       if let Some(local_fh) = self.small_files.try_open_readonly(inode, small_file_ttl).await {
         let keep = if !self.file_root && (!self.config.writable || self.config.watch_supported) {
@@ -554,10 +558,11 @@ impl BoxideFs {
     let flushed = self.write_behind.flush_inode(inode).await;
     let file_seq = self.small_files.current_seq();
     let data = self.prefetcher.read(inode, fh, offset, size).await?;
-    if !self.file_root
+    if self.config.cache.small_file_cache
+      && !self.file_root
       && offset == 0
       && data.len() <= SMALL_FILE_CACHE_MAX_BYTES
-      && (data.len() < size as usize || self.meta_cache.attr(inode, self.config.attr_ttl).is_some_and(|a| a.size as usize == data.len()))
+      && (data.len() < size as usize || self.meta_cache.attr(inode, self.config.cache.attr_ttl).is_some_and(|a| a.size as usize == data.len()))
       && !flushed
       && !self.write_behind.has_written(fh).await
     {
@@ -575,7 +580,11 @@ impl BoxideFs {
     self.prefetcher.invalidate_inode(inode).await;
     self.small_files.invalidate(inode).await;
     self.meta_cache.invalidate_inode(inode);
-    self.write_behind.write(inode, fh, offset, data).await
+    if self.config.cache.write_behind {
+      self.write_behind.write(inode, fh, offset, data).await
+    } else {
+      self.client.write(inode, fh, offset, data).await.map(|w| w.written)
+    }
   }
 
   async fn do_flush(&self, inode: u64, fh: u64, lock_owner: u64) -> FsResult<()> {
@@ -659,7 +668,7 @@ impl BoxideFs {
     self.neg_cache.invalidate(parent, &name);
     let attr = hybrid.mknod(parent, &name, mode)?;
     Ok(EntryReply {
-      ttl: self.config.entry_ttl,
+      ttl: self.config.cache.entry_ttl,
       attr: self.local_to_file_attr(&attr),
       generation: 0,
       session_epoch: 0,
@@ -674,7 +683,7 @@ impl BoxideFs {
       self.neg_cache.invalidate(parent, &name);
       let (attr, fh) = hybrid.create(parent, &name, mode, flags as u32)?;
       return Ok(CreateReply {
-        ttl: self.config.entry_ttl,
+        ttl: self.config.cache.entry_ttl,
         attr: self.local_to_file_attr(&attr),
         generation: 0,
         fh,
@@ -699,7 +708,7 @@ impl BoxideFs {
     self.record_server_ref_and_shed(epoch, attr.ino).await;
     // NOTICE: `ReplyCreate` expects FUSE `FOPEN_*` flags, not POSIX `O_*` flags.
     Ok(CreateReply {
-      ttl: self.config.entry_ttl,
+      ttl: self.config.cache.entry_ttl,
       attr: self.to_file_attr(&attr),
       generation: created.generation,
       fh: created.fh,
@@ -716,7 +725,7 @@ impl BoxideFs {
       self.neg_cache.invalidate(parent, &name);
       let attr = hybrid.mkdir(parent, &name, mode)?;
       return Ok(EntryReply {
-        ttl: self.config.entry_ttl,
+        ttl: self.config.cache.entry_ttl,
         attr: self.local_to_file_attr(&attr),
         generation: 0,
         session_epoch: 0,
@@ -729,7 +738,7 @@ impl BoxideFs {
     let attr = entry.attr.ok_or(errno::EIO)?;
     self.record_server_ref_and_shed(epoch, attr.ino).await;
     Ok(EntryReply {
-      ttl: self.config.entry_ttl,
+      ttl: self.config.cache.entry_ttl,
       attr: self.to_file_attr(&attr),
       generation: entry.generation,
       session_epoch: epoch,
@@ -818,7 +827,7 @@ impl BoxideFs {
       self.neg_cache.invalidate(parent, &name);
       let attr = hybrid.symlink(parent, &name, &link_target)?;
       return Ok(EntryReply {
-        ttl: self.config.entry_ttl,
+        ttl: self.config.cache.entry_ttl,
         attr: self.local_to_file_attr(&attr),
         generation: 0,
         session_epoch: 0,
@@ -831,7 +840,7 @@ impl BoxideFs {
     let attr = entry.attr.ok_or(errno::EIO)?;
     self.record_server_ref_and_shed(epoch, attr.ino).await;
     Ok(EntryReply {
-      ttl: self.config.entry_ttl,
+      ttl: self.config.cache.entry_ttl,
       attr: self.to_file_attr(&attr),
       generation: entry.generation,
       session_epoch: epoch,
@@ -859,7 +868,7 @@ impl BoxideFs {
       if cache.len() >= READLINK_CACHE_MAX_ENTRIES && !cache.contains_key(&inode) {
         cache.clear();
       }
-      cache.insert(inode, (now + self.config.entry_ttl, data.clone()));
+      cache.insert(inode, (now + self.config.cache.entry_ttl, data.clone()));
     }
     Ok(data)
   }
@@ -873,7 +882,7 @@ impl BoxideFs {
     let attr = entry.attr.ok_or(errno::EIO)?;
     self.record_server_ref_and_shed(epoch, attr.ino).await;
     Ok(EntryReply {
-      ttl: self.config.entry_ttl,
+      ttl: self.config.cache.entry_ttl,
       attr: self.to_file_attr(&attr),
       generation: entry.generation,
       session_epoch: epoch,
@@ -899,7 +908,7 @@ impl BoxideFs {
       namelen: st.namelen,
       frsize: st.frsize,
     };
-    *lock(&self.statfs_cache) = Some((now + self.config.attr_ttl, info));
+    *lock(&self.statfs_cache) = Some((now + self.config.cache.attr_ttl, info));
     Ok(info)
   }
 

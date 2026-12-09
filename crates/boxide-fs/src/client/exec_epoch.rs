@@ -229,7 +229,7 @@ impl ExecEpochCursor {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::client::MountConfig;
+  use crate::client::MountOptions;
 
 // mounts on the same executor whose target path overlaps `cwd`.
 #[test]
@@ -273,7 +273,7 @@ fn repro_f6_exec_epoch_cursor_matches_executor_cwd_on_non_identity_mount() {
   let dir = tempfile::tempdir().unwrap();
   let epoch_path = dir.path().join("exec-epoch");
   // Mount where actor target (/home/agent/workspace) != executor source (/srv/host/project).
-  let config = MountConfig::new("/home/agent/workspace", "build", "/srv/host/project", true, 1000, 1000);
+  let config = MountOptions::new("/home/agent/workspace").executor("build").source("/srv/host/project").owner(1000, 1000);
   let cursor = ExecEpochCursor::with_source(&epoch_path, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
   record_exec_epoch_at(&epoch_path, "build", "/srv/host/project/sub");
   assert!(

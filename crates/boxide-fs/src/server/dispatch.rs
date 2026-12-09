@@ -1,18 +1,15 @@
-//! Synchronous `FsRequest` -> `FsResponse` dispatch, single-file mount
-//! isolation, path-policy enforcement, and `PrefetchTree` BFS.
-
-use std::collections::{HashSet, VecDeque};
+//! Synchronous `FsRequest` -> `FsResponse` RPC router with path-policy enforcement.
 
 use boxide_proto::rbep::v1;
 
 use crate::sync::lock;
-use crate::wire::{FileName, ROOT_INO, errno, fs_err, linux_flags, open_flags_request_write};
+use crate::wire::{FileName, errno, fs_err, linux_flags, open_flags_request_write};
 
-use super::{HostFsInner, policy};
+use super::{HostFsInner, policy, prefetch, single_file};
 
 /// Default maximum directory entries returned by `ReadDirPlus` when the client
 /// leaves `max_entries == 0`.
-const DEFAULT_READDIR_MAX: usize = 256;
+pub(super) const DEFAULT_READDIR_MAX: usize = 256;
 
 /// Upper bound on a single `Read` RPC buffer to avoid unbounded allocations
 /// from malformed requests.
@@ -25,7 +22,7 @@ fn require_writable(inner: &HostFsInner) -> Result<(), v1::FsError> {
   Ok(())
 }
 
-fn paths_of(inner: &HostFsInner, ino: u64) -> Vec<String> {
+pub(super) fn paths_of(inner: &HostFsInner, ino: u64) -> Vec<String> {
   lock(&inner.paths).paths(ino).unwrap_or_default()
 }
 
@@ -33,7 +30,7 @@ fn child_paths_of(inner: &HostFsInner, parent: u64, name: &str) -> Vec<String> {
   paths_of(inner, parent).into_iter().map(|parent_rel| policy::join_rel(&parent_rel, name)).collect()
 }
 
-fn check_accessible_paths(inner: &HostFsInner, paths: &[String]) -> Result<(), v1::FsError> {
+pub(super) fn check_accessible_paths(inner: &HostFsInner, paths: &[String]) -> Result<(), v1::FsError> {
   let Some(pol) = &inner.policy else {
     return Ok(());
   };
@@ -99,7 +96,7 @@ fn symlink_excluded(inner: &HostFsInner, ino: u64, kind: i32, rel: Option<&str>)
   inner.backend.readlink(ino).is_ok_and(|target| pol.symlink_targets_excluded(rel, &target))
 }
 
-fn filter_and_record_entries(inner: &HostFsInner, parent_rel: &str, entries: &mut Vec<v1::FsDirEntry>) {
+pub(super) fn filter_and_record_entries(inner: &HostFsInner, parent_rel: &str, entries: &mut Vec<v1::FsDirEntry>) {
   if inner.policy.is_some() {
     let mut forgotten = Vec::new();
     entries.retain(|entry| {
@@ -133,60 +130,13 @@ fn filter_and_record_entries(inner: &HostFsInner, parent_rel: &str, entries: &mu
 
 pub(super) fn dispatch_sync(inner: &HostFsInner, mut body: v1::fs_request::Body) -> Result<v1::fs_response::Body, v1::FsError> {
   if let Some(root) = &inner.file_root {
-    file_root_request(&mut body, root.ino)?;
+    single_file::rewrite_request(&mut body, root.ino)?;
   }
   let mut reply = dispatch(inner, body)?;
-  if inner.file_root.is_some()
-    && let v1::fs_response::Body::Attr(r) = &mut reply
-    && let Some(attr) = &mut r.attr
-  {
-    if attr.kind != v1::FsFileType::Regular as i32 {
-      return Err(fs_err(errno::ESTALE, "single-file mount source is no longer a regular file"));
-    }
-    attr.ino = ROOT_INO;
+  if inner.file_root.is_some() {
+    single_file::rewrite_reply(&mut reply)?;
   }
   Ok(reply)
-}
-
-fn file_root_request(body: &mut v1::fs_request::Body, file_ino: u64) -> Result<(), v1::FsError> {
-  use v1::fs_request::Body as Req;
-  let ino = match body {
-    Req::Getattr(r) => &mut r.ino,
-    Req::Setattr(r) => &mut r.ino,
-    Req::Open(r) => &mut r.ino,
-    Req::Read(r) => &mut r.ino,
-    Req::Write(r) => &mut r.ino,
-    Req::Flush(r) => &mut r.ino,
-    Req::Fsync(r) => &mut r.ino,
-    Req::Release(r) => &mut r.ino,
-    Req::Statfs(r) => &mut r.ino,
-    Req::Getlock(r) => &mut r.ino,
-    Req::Setlock(r) => &mut r.ino,
-    Req::Forget(r) => {
-      r.items.clear();
-      return Ok(());
-    }
-    Req::Readlink(_) => return Err(fs_err(errno::EINVAL, "single-file mount is not a symlink")),
-    Req::Lookup(_)
-    | Req::Readdirplus(_)
-    | Req::Create(_)
-    | Req::CreateAndWrite(_)
-    | Req::Mkdir(_)
-    | Req::Unlink(_)
-    | Req::Rmdir(_)
-    | Req::Rename(_)
-    | Req::Symlink(_)
-    | Req::Link(_)
-    | Req::PrefetchTree(_) => {
-      return Err(fs_err(errno::ENOTDIR, "single-file mount has no children"));
-    }
-    Req::WatchControl(_) => return Ok(()),
-  };
-  if *ino != ROOT_INO {
-    return Err(fs_err(errno::ENOENT, "inode outside single-file mount"));
-  }
-  *ino = file_ino;
-  Ok(())
 }
 
 fn dispatch(inner: &HostFsInner, body: v1::fs_request::Body) -> Result<v1::fs_response::Body, v1::FsError> {
@@ -424,85 +374,7 @@ fn dispatch(inner: &HostFsInner, body: v1::fs_request::Body) -> Result<v1::fs_re
       b.setlock(r.ino, r.fh, r.lock_owner, range, r.sleep)?;
       Ok(Resp::Ok(v1::FsOk {}))
     }
-    Req::PrefetchTree(r) => {
-      const MAX_DEPTH_CAP: usize = 8;
-      const MAX_DIRS_CAP: usize = 4096;
-      const MAX_TOTAL_ENTRIES: usize = 20_000;
-
-      let max_depth = (r.max_depth as usize).min(MAX_DEPTH_CAP);
-      let max_dirs = if r.max_dirs == 0 {
-        256
-      } else {
-        (r.max_dirs as usize).min(MAX_DIRS_CAP)
-      };
-      let start_rels = paths_of(inner, r.ino);
-      check_accessible_paths(inner, &start_rels)?;
-      let skip: HashSet<&[u8]> = r.skip_names.iter().map(Vec::as_slice).collect();
-      let mut queue = VecDeque::new();
-      queue.push_back((r.ino, 0usize, start_rels.into_iter().next().unwrap_or_default()));
-
-      let mut dirs = Vec::new();
-      let mut total_entries = 0usize;
-      while let Some((dir_ino, depth, rel_dir)) = queue.pop_front() {
-        if dirs.len() >= max_dirs || total_entries >= MAX_TOTAL_ENTRIES {
-          queue.push_front((dir_ino, depth, rel_dir));
-          break;
-        }
-        let mut all_entries = Vec::new();
-        let mut offset = 0u64;
-        let mut failed = false;
-        loop {
-          match b.readdirplus(dir_ino, offset, DEFAULT_READDIR_MAX, generation) {
-            Ok((batch, eof)) => {
-              let last_offset = batch.last().map(|e| e.offset);
-              all_entries.extend(batch);
-              if eof {
-                break;
-              }
-              match last_offset {
-                Some(next) if next > offset => offset = next,
-                _ => break,
-              }
-            }
-            Err(_) => {
-              failed = true;
-              break;
-            }
-          }
-        }
-        if failed {
-          continue;
-        }
-        filter_and_record_entries(inner, &rel_dir, &mut all_entries);
-        let in_git = rel_dir == ".git" || rel_dir.starts_with(".git/");
-
-        for entry in &all_entries {
-          let Some(attr) = entry.attr.as_ref() else {
-            continue;
-          };
-          let kind = v1::FsFileType::try_from(attr.kind).ok();
-          if kind == Some(v1::FsFileType::Directory) && depth < max_depth && entry.ino > ROOT_INO && !skip.contains(entry.name.as_slice()) {
-            let entry_name = String::from_utf8_lossy(&entry.name);
-            let skip_git_sub = in_git && matches!(entry_name.as_ref(), "objects" | "logs" | "hooks" | "worktrees" | "modules");
-            if !skip_git_sub {
-              let child_rel = if rel_dir.is_empty() {
-                entry_name.into_owned()
-              } else {
-                format!("{rel_dir}/{entry_name}")
-              };
-              queue.push_back((entry.ino, depth + 1, child_rel));
-            }
-          }
-        }
-        total_entries += all_entries.len();
-        dirs.push(v1::FsPrefetchDir {
-          ino: dir_ino,
-          entries: all_entries,
-        });
-      }
-      let unvisited = queue.into_iter().map(|(ino, _, _)| ino).collect();
-      Ok(Resp::PrefetchTree(v1::FsPrefetchTreeReply { dirs, unvisited }))
-    }
+    Req::PrefetchTree(r) => Ok(Resp::PrefetchTree(prefetch::prefetch_tree(inner, r)?)),
     Req::WatchControl(_) => Ok(Resp::Ok(v1::FsOk {})),
   }
 }

@@ -3,39 +3,34 @@
 use std::sync::Arc;
 
 use boxide_proto::rbep::v1;
-use futures_util::{Stream, StreamExt};
-use tokio::sync::mpsc;
+use futures_util::StreamExt;
 use tokio::task::JoinSet;
 
+use crate::transport::FsTransport;
 use crate::wire::errno;
 
 use super::{HostFs, err_response, watch};
 
 impl HostFs {
-  /// Serve a multiplexed RBEP v1 file stream: opens the mount described by
-  /// `mount_req`, emits the initial `id = 0` `FsMounted` frame, starts the
-  /// host watcher (for writable directory mounts), and dispatches incoming
-  /// `FsRequest`s concurrently onto Tokio tasks.
+  /// Serve a multiplexed RBEP v1 file stream over `transport`: opens the mount
+  /// described by `mount_req`, emits the initial `id = 0` `FsMounted` frame,
+  /// starts the host watcher (for writable directory mounts), and dispatches
+  /// incoming `FsRequest`s concurrently onto Tokio tasks.
   ///
-  /// Returns `Ok(())` when the incoming stream closes cleanly, or an [`crate::Error`]
+  /// Returns `Ok(())` when the incoming stream closes cleanly, or a [`crate::Error`]
   /// if opening the mount, sending the initial handshake, or reading the
   /// incoming stream fails.
-  pub async fn serve_stream<In, E, OpenFn>(
-    mount_req: v1::FsMount,
-    mut incoming: In,
-    outbound: mpsc::Sender<v1::FsResponse>,
-    open_fs: OpenFn,
-  ) -> crate::Result<()>
+  pub async fn serve<T, OpenFn>(mount_req: v1::FsMount, transport: T, open_fs: OpenFn) -> crate::Result<()>
   where
-    In: Stream<Item = Result<v1::FsRequest, E>> + Unpin + Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    OpenFn: FnOnce(&v1::FsMount) -> Result<HostFs, v1::FsError> + Send,
+    T: FsTransport<v1::FsResponse, v1::FsRequest>,
+    OpenFn: FnOnce(&v1::FsMount) -> crate::Result<HostFs> + Send,
   {
+    let (outbound, mut incoming) = transport.into_parts();
     let fs = match open_fs(&mount_req) {
       Ok(fs) => fs,
       Err(err) => {
-        let _ = outbound.send(err_response(0, err.clone())).await;
-        return Err(err.into());
+        let _ = outbound.send(err_response(0, err.to_fs_error())).await;
+        return Err(err);
       }
     };
 
@@ -90,7 +85,7 @@ impl HostFs {
         }
         Err(err) => {
           tracing::debug!("fs session stream error: {err}");
-          stream_err = Some(crate::Error::Protocol(format!("fs session stream error: {err}")));
+          stream_err = Some(err);
           break;
         }
       }

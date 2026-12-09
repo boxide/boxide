@@ -30,8 +30,10 @@ boxide-fs = { path = "crates/boxide-fs" }
 boxide-proto = { path = "crates/boxide-proto" }
 boxide-rbep = { path = "crates/boxide-rbep" }
 bytes = "1"
+dunce = "1"
 futures-util = "0.3"
 fuser = { version = "0.19", default-features = false }
+globset = "0.4"
 libc = "0.2"
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-build = "2"

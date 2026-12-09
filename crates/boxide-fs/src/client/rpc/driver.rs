@@ -1,5 +1,5 @@
 //! Background session demuxer, handshake reader, and exponential-backoff
-//! reconnection driver for [`super::FsRpcClient`].
+//! reconnection driver for [`super::FsClient`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +47,7 @@ pub(super) type PendingMap = Mutex<PendingState>;
 /// any early `FsEvents` frames) and returns `(FsMounted, remaining_stream)`.
 pub(super) async fn read_mounted_stream<S>(mut rx: S) -> Result<(FsMounted, S), i32>
 where
-  S: Stream<Item = Result<FsResponse, String>> + Unpin,
+  S: Stream<Item = crate::Result<FsResponse>> + Unpin,
 {
   loop {
     match rx.next().await {
@@ -191,7 +191,7 @@ async fn reconnect_session(cfg: &ReconnectConfig, cancel: &CancellationToken) ->
 async fn attempt_reconnect(cfg: &ReconnectConfig) -> AttemptResult {
   let (tx, mut rx) = match (cfg.connector)().await {
     Ok(pair) => pair,
-    Err(err) => return AttemptResult::Retry(err),
+    Err(err) => return AttemptResult::Retry(err.to_string()),
   };
 
   loop {

@@ -1,4 +1,4 @@
-//! FUSE3 mount lifecycle: [`MountGuard`], [`spawn_mount`], and [`mount_with_stream`].
+//! FUSE3 mount lifecycle: [`MountGuard`] and [`spawn_mount`].
 
 mod target;
 
@@ -9,16 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use boxide_proto::rbep::v1::{FsFileType, FsLockMode, FsMounted, FsRequest, FsResponse};
+use boxide_proto::rbep::v1::{FsFileType, FsLockMode, FsMounted};
 use fuser::{Config, MountOption, Session, SessionACL};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::BoxideFs;
 use super::bridge::FuserBridge;
-use crate::client::MountConfig;
-use crate::client::rpc::FsRpcClient;
+use crate::client::rpc::FsClient;
+use crate::client::{CacheConfig, MountOptions};
 
 /// Handle to a running FUSE3 mount.
 ///
@@ -59,7 +59,7 @@ impl Drop for MountGuard {
   }
 }
 
-fn build_mount_config(config: &MountConfig, allow_other: bool) -> Config {
+fn build_mount_config(config: &MountOptions, allow_other: bool) -> Config {
   let mut cfg = Config::default();
   cfg.mount_options = vec![
     MountOption::FSName("boxide-fs".to_owned()),
@@ -78,27 +78,29 @@ fn build_mount_config(config: &MountConfig, allow_other: bool) -> Config {
   cfg
 }
 
-/// Mounts a workspace over an existing [`FsRpcClient`], performing the initial
-/// `FsMount` handshake and monitoring client cancellation for automatic
+/// Mounts a workspace over an existing [`FsClient`], performing the initial
+/// target preparation and monitoring client cancellation for automatic
 /// unmount on disconnect or `FsForceUnmount`.
-pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut config: MountConfig) -> Result<MountGuard> {
+pub async fn spawn_mount(client: Arc<FsClient>, mounted: FsMounted, mut config: MountOptions) -> Result<MountGuard> {
   let root = mounted.root.as_ref().context("FsMount did not return root attributes")?;
   let kind = FsFileType::try_from(root.kind).context("FsMount returned an unknown root type")?;
   target::prepare(Path::new(&config.target), kind, config.uid, config.gid)?;
   if kind == FsFileType::Regular {
-    config.attr_ttl = Duration::ZERO;
-    config.entry_ttl = Duration::ZERO;
+    config.cache.attr_ttl = Duration::ZERO;
+    config.cache.entry_ttl = Duration::ZERO;
+    config.cache.negative_ttl = Duration::ZERO;
   }
 
   config.writable = !mounted.read_only;
   if mounted.max_io_bytes > 0 {
-    config.max_io_bytes = mounted.max_io_bytes;
+    config.cache.max_io_bytes = mounted.max_io_bytes;
   }
   config.case_insensitive = !mounted.capabilities.iter().any(|c| c == crate::rbep_cap::CASE_SENSITIVE);
   config.watch_supported = mounted.capabilities.iter().any(|c| c == crate::rbep_cap::WATCH);
-  if config.watch_supported && kind != FsFileType::Regular && config.attr_ttl == MountConfig::DEFAULT_ATTR_TTL {
-    config.attr_ttl = MountConfig::DEFAULT_WATCHED_TTL;
-    config.entry_ttl = MountConfig::DEFAULT_WATCHED_TTL;
+  if config.watch_supported && kind != FsFileType::Regular && config.cache.attr_ttl == CacheConfig::DEFAULT_ATTR_TTL {
+    config.cache.attr_ttl = CacheConfig::DEFAULT_WATCHED_TTL;
+    config.cache.entry_ttl = CacheConfig::DEFAULT_WATCHED_TTL;
+    config.cache.negative_ttl = CacheConfig::DEFAULT_WATCHED_TTL;
   }
   if let Ok(mode) = FsLockMode::try_from(mounted.lock_mode)
     && mode != FsLockMode::Unspecified
@@ -125,10 +127,10 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut confi
       fs: Arc::clone(&fs),
       runtime: mount_runtime.clone(),
     };
-    let cfg = build_mount_config(&mount_config, true);
+    let cfg = build_mount_config(&mount_config, mount_config.allow_other);
     match Session::new(bridge, Path::new(&mount_target), &cfg) {
       Ok(session) => Ok((fs, session)),
-      Err(err) if unsafe { libc::geteuid() != 0 } => {
+      Err(err) if mount_config.allow_other && unsafe { libc::geteuid() != 0 } => {
         tracing::warn!("unprivileged FUSE3 mount with allow_other failed at {mount_target} ({err}); retrying without allow_other");
         let fs = make_fs();
         let bridge = FuserBridge {
@@ -229,17 +231,4 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut confi
     cancel: guard_cancel,
     task,
   })
-}
-
-/// Convenience entry point that reads the initial `FsMounted` handshake from a
-/// raw bidirectional RBEP v1 file stream, constructs an [`FsRpcClient`], and
-/// mounts it at `config.target`.
-pub async fn mount_with_stream<S>(tx: mpsc::Sender<FsRequest>, rx: S, config: MountConfig) -> Result<MountGuard>
-where
-  S: futures_util::Stream<Item = std::result::Result<FsResponse, String>> + Unpin + Send + 'static,
-{
-  let (mounted, rx) =
-    FsRpcClient::read_mounted(rx).await.map_err(|errno| crate::Error::backend(errno, format!("FsMount failed with errno {errno}")))?;
-  let client = FsRpcClient::from_stream(tx, rx);
-  spawn_mount(client, mounted, config).await
 }

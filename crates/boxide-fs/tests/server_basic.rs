@@ -7,7 +7,7 @@ use std::fs;
 
 use boxide_fs::server::{HostFs, PathPolicy};
 use boxide_fs::wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO, errno, linux_flags};
-use boxide_fs::ConfinementError;
+use boxide_fs::{ConfinementError, RootConfinement};
 use boxide_proto::rbep::v1;
 use common::{call, expect_err, req};
 use tempfile::TempDir;
@@ -18,7 +18,8 @@ fn host_fs_builds_mounted_reply_and_enforces_confinement() {
   let sub = dir.path().join("src");
   fs::create_dir_all(&sub).unwrap();
 
-  let host_fs = HostFs::new(dir.path(), false).unwrap();
+  let confinement = RootConfinement::new([dir.path()]).unwrap();
+  let host_fs = HostFs::builder(dir.path()).confinement(confinement).read_only(false).build().unwrap();
   assert!(!host_fs.is_read_only());
 
   let mounted = host_fs.mounted_reply(v1::FsLockMode::Local);
@@ -27,7 +28,7 @@ fn host_fs_builds_mounted_reply_and_enforces_confinement() {
   assert!(mounted.capabilities.contains(&"fs.compound".to_owned()));
 
   let resolved = host_fs.resolve_relative("src").unwrap();
-  assert_eq!(resolved, fs::canonicalize(&sub).unwrap());
+  assert_eq!(resolved, dunce::canonicalize(&sub).unwrap());
 
   let err = host_fs.resolve_relative("../outside").unwrap_err();
   assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
@@ -36,7 +37,7 @@ fn host_fs_builds_mounted_reply_and_enforces_confinement() {
 #[test]
 fn host_fs_handle_request_serves_statfs() {
   let dir = TempDir::new().unwrap();
-  let host_fs = HostFs::new(dir.path(), true).unwrap();
+  let host_fs = HostFs::builder(dir.path()).read_only(true).build().unwrap();
   assert!(host_fs.is_read_only());
 
   let resp = host_fs.handle_request(&v1::FsRequest {
@@ -56,7 +57,7 @@ fn host_fs_builder_configures_read_only_lock_mode_and_policy() {
   fs::write(dir.path().join("hidden.txt"), b"secret").unwrap();
   fs::write(dir.path().join("visible.txt"), b"ok").unwrap();
 
-  let policy = PathPolicy::new(dir.path(), vec!["hidden.txt".into()], Vec::new());
+  let policy = PathPolicy::builder().exclude(["hidden.txt"]).build().unwrap();
   let host_fs = HostFs::builder(dir.path()).read_only(true).lock_mode(v1::FsLockMode::Remote).policy(policy).build().unwrap();
 
   assert!(host_fs.is_read_only());
@@ -81,7 +82,7 @@ fn host_fs_builder_configures_read_only_lock_mode_and_policy() {
 #[tokio::test]
 async fn lookup_getattr_setattr_and_readdirplus() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   let root = fs.root_attr();
   assert_eq!(root.ino, ROOT_INO);
@@ -232,7 +233,7 @@ async fn lookup_getattr_setattr_and_readdirplus() {
 #[tokio::test]
 async fn create_write_read_flush_fsync_release() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(tmp.path()).build().unwrap();
 
   // Create with O_WRONLY + writeback: true (should promote to O_RDWR).
   let created = match call(

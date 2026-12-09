@@ -11,26 +11,27 @@
 //!   Win32 `LockFileEx`).
 
 use std::collections::HashMap;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use boxide_proto::rbep::v1;
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
   CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateHardLinkW, CreateSymbolicLinkW, DELETE, FILE_ATTRIBUTE_NORMAL,
   FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
   FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO,
-  FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-  FileDispositionInfo, FileDispositionInfoEx, FileEndOfFileInfo, FileRenameInfoEx, FlushFileBuffers, GetDiskFreeSpaceExW,
-  OPEN_ALWAYS, OPEN_EXISTING, ReadFile, RemoveDirectoryW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-  SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileInformationByHandle, TRUNCATE_EXISTING,
+  FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_WRITE_ATTRIBUTES,
+  FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileEndOfFileInfo, FileRenameInfoEx, FlushFileBuffers,
+  GetDiskFreeSpaceExW, GetFileInformationByHandleEx, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
+  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileInformationByHandle, TRUNCATE_EXISTING,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::lock_table::LockTable;
 use crate::sync::lock;
-use crate::wire::{FileName, ROOT_INO, adjust_writeback_flags, errno, fs_err, io_to_fs_err, linux_flags};
+use crate::wire::{FileName, ROOT_INO, adjust_writeback_flags, errno, fs_err, io_to_fs_err, linux_flags, win32_to_linux_errno};
 
 use super::windows_ffi::{
   FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS, HandleData, InodeData, InodeStore, OwnedHandle,

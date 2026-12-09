@@ -123,7 +123,7 @@ mod tests {
   #[test]
   fn rescan_flag_on_other_event_triggers_overflow() {
     let dir = tempfile::tempdir().unwrap();
-    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+    let fs = HostFs::builder(dir.path()).build().unwrap();
     let canon = std::fs::canonicalize(dir.path()).unwrap();
     let mut pending = HashMap::new();
     let mut overflowed = false;
@@ -142,7 +142,7 @@ mod tests {
   #[test]
   fn debounce_preserves_remove_followed_by_chmod_or_write() {
     let dir = tempfile::tempdir().unwrap();
-    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+    let fs = HostFs::builder(dir.path()).build().unwrap();
     let canon = std::fs::canonicalize(dir.path()).unwrap();
     let target = canon.join("deleted.txt");
     let mut pending = HashMap::new();

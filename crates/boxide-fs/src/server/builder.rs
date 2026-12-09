@@ -34,6 +34,13 @@ impl HostFsBuilder {
     }
   }
 
+  /// Create a builder pre-populated from a wire [`v1::FsMount`] request.
+  pub fn from_mount(mount: &v1::FsMount) -> crate::Result<Self> {
+    let root_str = std::str::from_utf8(&mount.root).map_err(|_| fs_err(errno::EINVAL, "non-UTF-8 mount root"))?;
+    let lock_mode = v1::FsLockMode::try_from(mount.lock_mode).unwrap_or(v1::FsLockMode::Local);
+    Ok(Self::new(root_str).read_only(mount.read_only).lock_mode(lock_mode))
+  }
+
   /// Configure whether mutating operations are rejected with `EROFS`.
   pub fn read_only(mut self, read_only: bool) -> Self {
     self.writable = !read_only;
@@ -92,13 +99,17 @@ impl HostFsBuilder {
     };
 
     let case_insensitive = backend.case_insensitive();
-    let policy = self.policy.filter(|p| !p.is_empty()).map(|p| {
-      if case_insensitive {
-        p.with_case_insensitive(true)
-      } else {
-        p
+    let policy = match self.policy.filter(|p| !p.is_empty()) {
+      Some(p) => {
+        let p = p.anchor_root(&root);
+        Some(if case_insensitive {
+          p.with_case_insensitive(true)?
+        } else {
+          p
+        })
       }
-    });
+      None => None,
+    };
     let mut paths = policy::InodePaths::default();
     if let Some(ref attr) = file_root {
       paths.record(attr.ino, String::new());

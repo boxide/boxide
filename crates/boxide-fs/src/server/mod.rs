@@ -13,11 +13,13 @@ mod backend;
 mod builder;
 mod dispatch;
 mod policy;
+mod prefetch;
 mod session;
+mod single_file;
 pub(crate) mod watch;
 
 pub use builder::HostFsBuilder;
-pub use policy::PathPolicy;
+pub use policy::{PathPolicy, PathPolicyBuilder};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,47 +63,9 @@ impl HostFs {
     HostFsBuilder::new(root)
   }
 
-  /// Create a `HostFs` confined solely to `root`.
-  pub fn new(root: impl AsRef<Path>, read_only: bool) -> crate::Result<Self> {
-    let confinement = RootConfinement::new([root.as_ref()])?;
-    Self::with_confinement(confinement, root, read_only)
-  }
-
-  /// Create a `HostFs` whose `root` is validated against an existing
-  /// `RootConfinement` policy (for multi-root servers).
-  pub fn with_confinement(confinement: RootConfinement, root: impl AsRef<Path>, read_only: bool) -> crate::Result<Self> {
-    Self::builder(root.as_ref()).confinement(confinement).read_only(read_only).build()
-  }
-
-  /// Open a directory or regular file for serving RBEP v1 file stream RPCs.
-  pub fn open(root: impl AsRef<Path>, writable: bool, lock_mode: v1::FsLockMode) -> Result<Self, v1::FsError> {
-    Self::open_with_policy(root, writable, lock_mode, None)
-  }
-
   /// Open a mount from its wire [`v1::FsMount`] request.
-  pub fn open_mount(mount: &v1::FsMount) -> Result<Self, v1::FsError> {
-    Self::open_mount_with_policy(mount, None)
-  }
-
-  /// Open a mount from its wire [`v1::FsMount`] request with an optional [`PathPolicy`].
-  pub fn open_mount_with_policy(mount: &v1::FsMount, policy: Option<PathPolicy>) -> Result<Self, v1::FsError> {
-    let root_str = std::str::from_utf8(&mount.root).map_err(|_| fs_err(errno::EINVAL, "non-UTF-8 mount root"))?;
-    let lock_mode = v1::FsLockMode::try_from(mount.lock_mode).unwrap_or(v1::FsLockMode::Local);
-    Self::open_with_policy(root_str, !mount.read_only, lock_mode, policy)
-  }
-
-  /// Open a directory or regular file with an optional [`PathPolicy`].
-  pub fn open_with_policy(
-    root: impl AsRef<Path>,
-    writable: bool,
-    lock_mode: v1::FsLockMode,
-    policy: Option<PathPolicy>,
-  ) -> Result<Self, v1::FsError> {
-    let mut builder = Self::builder(root.as_ref()).writable(writable).lock_mode(lock_mode);
-    if let Some(policy) = policy {
-      builder = builder.policy(policy);
-    }
-    builder.build().map_err(crate::Error::into_fs_error)
+  pub fn open_mount(mount: &v1::FsMount) -> crate::Result<Self> {
+    HostFsBuilder::from_mount(mount)?.build()
   }
 
   /// Canonical or configured root path served by this `HostFs`.
@@ -281,6 +245,16 @@ impl HostFs {
   }
 }
 
+impl crate::service::FsBackend for HostFs {
+  fn capabilities(&self) -> FsCapabilities {
+    self.capabilities().clone()
+  }
+
+  fn handle(&self, req: v1::FsRequest) -> impl std::future::Future<Output = v1::FsResponse> + Send {
+    HostFs::handle(self, req)
+  }
+}
+
 pub(super) fn err_response(id: u64, err: v1::FsError) -> v1::FsResponse {
   v1::FsResponse {
     id,
@@ -302,7 +276,7 @@ mod whitebox_tests {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("fmt.rs");
     std::fs::write(&file, b"fn main(){}").unwrap();
-    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+    let fs = HostFs::builder(dir.path()).build().unwrap();
 
     let entry = match fs
       .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
@@ -354,7 +328,7 @@ mod whitebox_tests {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("dir_a")).unwrap();
     std::fs::write(dir.path().join("dir_a/file.txt"), b"v1").unwrap();
-    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+    let fs = HostFs::builder(dir.path()).build().unwrap();
 
     let dir_ino = match fs
       .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
@@ -395,8 +369,8 @@ mod whitebox_tests {
     std::fs::write(dir.path().join("sub/secret.txt"), "top-secret").unwrap();
     std::fs::write(dir.path().join("sub/visible.txt"), "hello").unwrap();
 
-    let policy = PathPolicy::new(dir.path(), vec!["sub/secret.txt".to_string()], Vec::new());
-    let fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+    let policy = PathPolicy::builder().exclude(["sub/secret.txt"]).build().unwrap();
+    let fs = HostFs::builder(dir.path()).policy(policy).build().unwrap();
 
     let sub_resp = fs
       .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {

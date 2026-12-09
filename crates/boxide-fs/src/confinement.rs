@@ -44,9 +44,10 @@ pub struct RootConfinement {
 impl RootConfinement {
   /// Build a confinement policy from one or more existing root directories.
   ///
-  /// Each root is canonicalized via `std::fs::canonicalize` so subsequent
+  /// Each root is canonicalized via `dunce::canonicalize` so subsequent
   /// prefix checks compare real filesystem paths (resolving `/var` -> `/private/var`
-  /// on macOS, drive/UNC prefixes on Windows, and symlinked parent directories).
+  /// on macOS, stripping `\\?\` verbatim prefixes on Windows, and resolving
+  /// symlinked parent directories).
   pub fn new<I, P>(allowed_roots: I) -> Result<Self, ConfinementError>
   where
     I: IntoIterator<Item = P>,
@@ -55,7 +56,7 @@ impl RootConfinement {
     let mut roots = Vec::new();
     for root in allowed_roots {
       let raw = root.as_ref();
-      let canonical = fs::canonicalize(raw).map_err(|source| ConfinementError::InvalidRoot {
+      let canonical = dunce::canonicalize(raw).map_err(|source| ConfinementError::InvalidRoot {
         path: raw.to_path_buf(),
         source,
       })?;
@@ -94,7 +95,7 @@ impl RootConfinement {
     let mut cursor = requested.to_path_buf();
 
     loop {
-      match fs::canonicalize(&cursor) {
+      match dunce::canonicalize(&cursor) {
         Ok(canonical_ancestor) => {
           let mut resolved = canonical_ancestor;
           for part in tail.into_iter().rev() {
@@ -175,17 +176,17 @@ mod tests {
     fs::write(&file, b"hi").unwrap();
 
     let confinement = RootConfinement::new([dir.path()]).unwrap();
-    let canonical_root = fs::canonicalize(dir.path()).unwrap();
+    let canonical_root = dunce::canonicalize(dir.path()).unwrap();
 
     assert_eq!(confinement.resolve(dir.path()).unwrap(), canonical_root);
-    assert_eq!(confinement.resolve(&file).unwrap(), fs::canonicalize(&file).unwrap());
+    assert_eq!(confinement.resolve(&file).unwrap(), dunce::canonicalize(&file).unwrap());
   }
 
   #[test]
   fn allows_nonexistent_leaf_under_allowed_root() {
     let dir = TempDir::new().unwrap();
     let confinement = RootConfinement::new([dir.path()]).unwrap();
-    let canonical_root = fs::canonicalize(dir.path()).unwrap();
+    let canonical_root = dunce::canonicalize(dir.path()).unwrap();
 
     let target = dir.path().join("future").join("file.txt");
     let resolved = confinement.resolve(&target).unwrap();
@@ -264,6 +265,6 @@ mod tests {
     fs::write(&file_b, b"ok").unwrap();
 
     let confinement = RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
-    assert_eq!(confinement.resolve(&file_b).unwrap(), fs::canonicalize(&file_b).unwrap());
+    assert_eq!(confinement.resolve(&file_b).unwrap(), dunce::canonicalize(&file_b).unwrap());
   }
 }

@@ -1,12 +1,13 @@
-//! Integration tests for [`boxide_fs::client::FsRpcClient`] multiplexing and reconnection.
+//! Integration tests for [`boxide_fs::client::FsClient`] multiplexing and reconnection.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boxide_fs::client::{FsRpcClient, SessionConnector, SessionResponseStream};
+use boxide_fs::client::{FsClient, SessionConnector, SessionResponseStream};
 use boxide_fs::rbep_cap;
 use boxide_fs::wire::errno::EIO;
+use boxide_fs::{ChannelTransport, Error};
 use boxide_proto::rbep::v1::{
   FsAttr, FsAttrReply, FsError, FsEventBatch, FsLockMode, FsMounted, FsRequest, FsResponse, FsStatFsReply, fs_request, fs_response,
 };
@@ -16,9 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 #[tokio::test]
 async fn rpc_client_multiplexes_out_of_order_responses() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(16);
-  let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(16);
+  let (resp_tx, resp_rx) = mpsc::channel::<FsResponse>(16);
 
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
+  let client = FsClient::from_transport(ChannelTransport::new(req_tx, resp_rx));
 
   // Mock server that collects two requests and replies in reverse order.
   tokio::spawn(async move {
@@ -45,10 +46,10 @@ async fn rpc_client_multiplexes_out_of_order_responses() {
         }),
       };
       resp_tx
-        .send(Ok(FsResponse {
+        .send(FsResponse {
           id: r.id,
           body: Some(body),
-        }))
+        })
         .await
         .unwrap();
     }
@@ -62,9 +63,9 @@ async fn rpc_client_multiplexes_out_of_order_responses() {
 #[tokio::test]
 async fn rpc_client_fails_fast_with_eio_on_disconnect() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(8);
-  let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<FsResponse>(8);
 
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
+  let client = FsClient::from_transport(ChannelTransport::new(req_tx, resp_rx));
 
   // Receive the request and immediately drop the response stream (disconnect).
   tokio::spawn(async move {
@@ -83,7 +84,7 @@ async fn rpc_client_fails_fast_with_eio_on_disconnect() {
 #[tokio::test]
 async fn rpc_client_reconnects_after_transient_disconnect_and_replays_mount() {
   let (req_tx1, mut req_rx1) = mpsc::channel::<FsRequest>(8);
-  let (resp_tx1, resp_rx1) = mpsc::channel::<Result<FsResponse, String>>(8);
+  let (resp_tx1, resp_rx1) = mpsc::channel::<boxide_fs::Result<FsResponse>>(8);
 
   let attempts = Arc::new(AtomicUsize::new(0));
   let attempts_for_conn = Arc::clone(&attempts);
@@ -91,7 +92,7 @@ async fn rpc_client_reconnects_after_transient_disconnect_and_replays_mount() {
     let attempt = attempts_for_conn.fetch_add(1, Ordering::SeqCst);
     Box::pin(async move {
       let (tx, mut rx) = mpsc::channel::<FsRequest>(8);
-      let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(8);
+      let (resp_tx, resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(8);
 
       tokio::spawn(async move {
         if attempt == 0 {
@@ -155,7 +156,7 @@ async fn rpc_client_reconnects_after_transient_disconnect_and_replays_mount() {
     })
   });
 
-  let client = FsRpcClient::with_connector(req_tx1, ReceiverStream::new(resp_rx1), connector, Duration::from_secs(5));
+  let client = FsClient::with_connector(req_tx1, ReceiverStream::new(resp_rx1), connector, Duration::from_secs(5));
 
   tokio::spawn(async move {
     let _req = req_rx1.recv().await.unwrap();
@@ -180,16 +181,16 @@ async fn rpc_client_reconnects_after_transient_disconnect_and_replays_mount() {
 #[tokio::test]
 async fn rpc_client_cancels_when_reconnect_window_exhausted() {
   let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(8);
-  let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(8);
 
   let attempts = Arc::new(AtomicUsize::new(0));
   let attempts_for_conn = Arc::clone(&attempts);
   let connector: SessionConnector = Arc::new(move || {
     attempts_for_conn.fetch_add(1, Ordering::SeqCst);
-    Box::pin(async move { Err("host unavailable".into()) })
+    Box::pin(async move { Err(Error::Protocol("host unavailable".into())) })
   });
 
-  let client = FsRpcClient::with_connector(req_tx, ReceiverStream::new(resp_rx), connector, Duration::from_millis(120));
+  let client = FsClient::with_connector(req_tx, ReceiverStream::new(resp_rx), connector, Duration::from_millis(120));
 
   tokio::spawn(async move {
     let _req = req_rx.recv().await.unwrap();
@@ -211,7 +212,7 @@ async fn repro_f13_reconnect_survives_early_fs_events_before_mounted() {
   let attempts_for_conn = Arc::clone(&attempts);
 
   let (init_req_tx, init_req_rx) = mpsc::channel::<FsRequest>(16);
-  let (init_resp_tx, init_resp_rx) = mpsc::channel::<Result<FsResponse, String>>(16);
+  let (init_resp_tx, init_resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(16);
   // Immediately close initial stream to trigger reconnect.
   drop(init_req_rx);
   drop(init_resp_tx);
@@ -221,7 +222,7 @@ async fn repro_f13_reconnect_survives_early_fs_events_before_mounted() {
     Box::pin(async move {
       let n = attempts.fetch_add(1, Ordering::SeqCst);
       let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(16);
-      let (resp_tx, resp_rx) = mpsc::channel::<Result<FsResponse, String>>(16);
+      let (resp_tx, resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(16);
       tokio::spawn(async move {
         if n == 0 {
           // Early FsEventBatch (id=0) arrives ahead of FsMounted on reconnect.
@@ -269,7 +270,7 @@ async fn repro_f13_reconnect_survives_early_fs_events_before_mounted() {
     })
   });
 
-  let client = FsRpcClient::with_connector(init_req_tx, ReceiverStream::new(init_resp_rx), connector, Duration::from_secs(2));
+  let client = FsClient::with_connector(init_req_tx, ReceiverStream::new(init_resp_rx), connector, Duration::from_secs(2));
 
   let deadline = std::time::Instant::now() + Duration::from_secs(2);
   while client.session_epoch() < 1 && std::time::Instant::now() < deadline {

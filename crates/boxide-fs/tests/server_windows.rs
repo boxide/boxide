@@ -13,7 +13,7 @@ use common::{call, expect_err};
 #[tokio::test]
 async fn windows_posix_unlink_rename_case_aliasing_invalid_names_binary_and_advisory_locks() {
   let tmp = tempfile::tempdir().unwrap();
-  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Remote).unwrap();
+  let fs = HostFs::builder(tmp.path()).lock_mode(v1::FsLockMode::Remote).build().unwrap();
 
   // 1. Unlink while open with O_RDONLY (was EPERM on sftp-server.exe).
   let ro_entry = match call(

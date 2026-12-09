@@ -16,7 +16,7 @@ async fn single_file_root_reads_writes_and_never_exposes_its_parent() {
   let path = tmp.path().join("settings.json");
   std::fs::write(&path, b"initial").unwrap();
   std::fs::write(tmp.path().join("private.json"), b"sibling").unwrap();
-  let fs = HostFs::open(&path, true, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(&path).build().unwrap();
   assert_eq!(fs.root_attr().ino, ROOT_INO);
   assert_eq!(fs.root_attr().kind, v1::FsFileType::Regular as i32);
 
@@ -181,7 +181,7 @@ async fn single_file_read_only_mount_rejects_truncation_and_writes() {
   let tmp = tempfile::tempdir().unwrap();
   let path = tmp.path().join("settings.json");
   std::fs::write(&path, b"keep").unwrap();
-  let fs = HostFs::open(&path, false, v1::FsLockMode::Local).unwrap();
+  let fs = HostFs::builder(&path).read_only(true).build().unwrap();
   expect_err(
     call(
       &fs,

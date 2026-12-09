@@ -41,8 +41,8 @@ pub(super) struct FuserBridge {
 
 impl Filesystem for FuserBridge {
   fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-    let max_write = if self.fs.config.max_io_bytes > 0 {
-      self.fs.config.max_io_bytes.clamp(4096, MAX_WRITE_BYTES)
+    let max_write = if self.fs.config.cache.max_io_bytes > 0 {
+      self.fs.config.cache.max_io_bytes.clamp(4096, MAX_WRITE_BYTES)
     } else {
       MAX_WRITE_BYTES
     };
@@ -68,7 +68,7 @@ impl Filesystem for FuserBridge {
     let supported = config.capabilities();
     let _ = config.add_capabilities(desired & supported);
 
-    if self.fs.file_root || self.fs.config.lazy {
+    if self.fs.file_root || !self.fs.config.cache.prefetch {
       self.fs.prefetch_gate.finish();
     } else {
       spawn_metadata_prefetch(
@@ -80,7 +80,7 @@ impl Filesystem for FuserBridge {
         Arc::clone(&self.fs.meta_cache),
         Arc::clone(&self.fs.prefetch_gate),
         self.fs.config.case_insensitive,
-        self.fs.config.entry_ttl,
+        self.fs.config.cache.entry_ttl,
       );
     }
     Ok(())
@@ -204,7 +204,7 @@ impl Filesystem for FuserBridge {
   fn readdirplus(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
     let fs = Arc::clone(&self.fs);
     self.runtime.spawn(async move {
-      let ttl = fs.config.entry_ttl;
+      let ttl = fs.config.cache.entry_ttl;
       match fs.load_dir_items(ino.0, offset).await {
         Ok(items) => {
           for item in items {
