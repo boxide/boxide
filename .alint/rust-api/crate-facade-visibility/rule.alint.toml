@@ -1,0 +1,28 @@
+name = "crate-facade-visibility"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a single Rust source file for crate facade hygiene and visibility discipline.
+
+Principle:
+A library crate should present one intentional, minimal public surface. Each public type or function should have a single canonical import path rather than being exposed both through a public submodule and re-exported at the crate root. Internal wire helpers, codecs, or implementation modules should stay private (`mod` / `pub(crate)`), and `pub(crate)` types should not carry misleading `pub` methods that cannot be called outside the crate.
+
+Report a violation when this file does any of the following:
+1. Dual exposure (in `lib.rs` or `mod.rs`): declares a module `pub mod foo;` AND re-exports items from that same module with `pub use foo::{...};` in the same file (forcing callers to guess between two public import paths).
+2. Glob re-exports: uses `pub use some_module::*;` in non-test library code, hiding the exact public surface of the crate or module.
+3. Internal implementation leakage at the crate facade: exposes low-level wire/framing/codec helpers (such as raw codec constructors, frame-encoding helpers, internal flow-control accounting helpers, or internal capacity/frame-limit constants) as `pub` at the crate root (`lib.rs`) or as `pub fn` in a non-wire module when they are implementation details rather than primary library entry points.
+4. Misleading visibility on internal types: defines `pub fn` methods inside an `impl` block for a struct or enum that is itself `pub(crate)` or private (where `pub(crate) fn` or private `fn` reflects actual reachability).
+
+Anchor the finding on the `pub mod`, `pub use`, or `impl` / `pub fn` declaration that violates facade hygiene. Suggest the abstract visibility fix (such as making the submodule private while keeping curated root re-exports, replacing the glob with explicit re-exports, narrowing internal helpers to `pub(crate)`, or aligning method visibility with the owning type).
+
+Do NOT report:
+- A `pub mod` that is intentionally namespaced and NOT also re-exported via `pub use` from the same file.
+- Private modules (`mod foo;`) whose selected public items are re-exported with explicit `pub use foo::{...};` (this is the preferred facade pattern).
+- Normal `pub struct`, `pub enum`, or `pub fn` items defined inside a leaf submodule for re-export by `lib.rs` or `mod.rs` (never speculate about whether a parent file also marks this submodule `pub`).
+- Documented configuration or path constants defined in a private submodule for intentional re-export by a parent module.
+- Public constant tables (such as errno or flag tables) defined inside a dedicated wire/protocol-constants module (judge whether that module itself should be public at the crate root instead).
+- Generated code wrappers (such as `include!(concat!(env!("OUT_DIR"), ...))`) or FFI/binding entry points (`#[napi]`, `#[pyfunction]`, `extern "C"`) that must be `pub` for an external tool or runtime.
+- Trait implementations (`impl Trait for Type`), where methods cannot carry visibility modifiers.
+- Code inside `#[cfg(test)]` modules or test files.
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""

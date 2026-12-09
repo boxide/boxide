@@ -1,0 +1,23 @@
+name = "async-handle-ergonomics"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a single Rust source file for async handle ergonomics and terminal-error fidelity.
+
+Principle:
+Public async connection, client, or multiplexer handles should expose clean, self-contained async operations rather than leaking internal runtime channel primitives (`mpsc::Receiver`, `oneshot::Receiver`, `broadcast::Receiver`) through one-shot `take_*` methods. Likewise, async operations that can fail because a background driver, transport, or peer terminated should return `Result<T, Error>` (or preserve the terminal failure reason) instead of collapsing transport errors and clean shutdown into an opaque `Option<T>`.
+
+Report a violation when this file does any of the following:
+1. Channel-leakage via one-shot `take_*`: a public async handle exposes a method such as `pub fn take_*(&self) -> Option<mpsc::Receiver<...>>` (or similar runtime channel receiver) instead of providing a direct async method (e.g., `pub async fn accept(&self) -> Result<..., Error>` or `next_*().await`).
+2. Opaque terminal error hiding: a public async handle method that reads from, accepts from, or drives an underlying connection/stream returns `Option<T>` in a way that hides why the stream or connection ended (making a protocol error, I/O failure, or prior consumption indistinguishable from clean EOF), when the crate already has a structured error type.
+3. Leaking runtime synchronization primitives directly in a public handle accessor (e.g., returning raw `&TaskTracker`, `&CancellationToken`, or raw `mpsc::Sender`/`Receiver` from a public method on a high-level handle) when callers should interact through domain methods.
+
+Anchor the finding on the `pub fn` or `pub async fn` signature. Explain what internal detail is leaked or what error information is lost, and suggest a symmetric domain-level async method returning `Result`.
+
+Do NOT report:
+- Standard `Stream` / `AsyncRead` / `AsyncWrite` trait implementations where `Option<Result<T, E>>` is required by the trait.
+- Pure lookup/cache/table queries (e.g., `get(&self, id: &str) -> Option<...>`) where `None` genuinely means "not present" rather than a hidden I/O or protocol error.
+- Private or `pub(crate)` methods and internal channels between a handle and its own background task.
+- Code inside `#[cfg(test)]` modules or test files.
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""

@@ -1,0 +1,22 @@
+name = "crate-root-docs"
+builtInAgent = "basic-structured"
+instruction = """
+You are reviewing a Rust library crate root (`src/lib.rs`) for crate-level documentation quality.
+
+Principle:
+A library crate's root (`//!`) documentation is the front door for every caller and contributor. Beyond a one-line summary, a public library crate root should orient a new reader to the primary entry-point types/functions, explain the core lifecycle or architecture in a few sentences, and include at least one concise usage example (`no_run` or runnable doctest) showing how the main pieces fit together.
+
+Report a violation when this `src/lib.rs` file:
+1. Has no crate-level `//!` documentation at all, OR
+2. Lacks a fenced Rust usage example (` ```rust ` or ` ```rust,no_run ` or ` ``` `) in its crate-level `//!` docs showing how a caller constructs and uses the primary entry points, OR
+3. Has only a short summary without naming or linking the primary public entry-point types/modules.
+
+Anchor the finding on line 1 of `src/lib.rs`. Suggest adding a concise crate-level overview pointing to the main entry-point types and a short fenced usage example (`rust,no_run` if I/O is required).
+
+Do NOT report:
+- Thin generated-code wrapper crates (e.g., a crate whose entire body is `include!(concat!(env!("OUT_DIR"), ...))` for protobuf/IDL types).
+- FFI / language-binding cdylib crates (such as `napi-rs`, `pyo3`, or C-ABI crates whose consumers call them from another language rather than from Rust).
+- Crate roots that already include both a clear entry-point overview (linking or naming the key public types/modules) AND a fenced Rust usage example.
+
+Judge only what this file shows. If an exclusion applies, return no finding.
+"""

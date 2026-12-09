@@ -23,3 +23,7 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# alint local cache and installed plugin lock
+.alintcache
+.alint/plugins/
