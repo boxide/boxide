@@ -7,8 +7,8 @@ use std::time::Duration;
 use boxide_fs::client::{CacheConfig, FsClient, MountOptions};
 use boxide_fs::server::{HostFs, HostFsBuilder, PathPolicy, PathPolicyBuilder};
 use boxide_fs::{
-  ChannelTransport, ClientTransport, ConfinementError, Error, ErrorKind, FsBackend, FsBackendExt, FsCapabilities, FsLayer,
-  RootConfinement, ServerTransport, rbep_cap,
+  ChannelTransport, ClientTransport, Error, ErrorKind, FsBackend, FsBackendExt, FsCapabilities, FsLayer,
+  RootPolicy, RootPolicyError, ServerTransport, rbep_cap,
 };
 use boxide_proto::rbep::v1::{self, FsLockMode};
 
@@ -20,14 +20,14 @@ fn public_types_are_send_and_sync() {
   assert_send_sync::<HostFsBuilder>();
   assert_send_sync::<PathPolicy>();
   assert_send_sync::<PathPolicyBuilder>();
-  assert_send_sync::<RootConfinement>();
+  assert_send_sync::<RootPolicy>();
   assert_send_sync::<FsCapabilities>();
   assert_send_sync::<CacheConfig>();
   assert_send_sync::<MountOptions>();
   assert_send_sync::<FsClient>();
   assert_send_sync::<Error>();
   assert_send_sync::<ErrorKind>();
-  assert_send_sync::<ConfinementError>();
+  assert_send_sync::<RootPolicyError>();
 }
 
 #[test]

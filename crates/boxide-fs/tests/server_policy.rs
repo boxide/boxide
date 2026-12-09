@@ -7,7 +7,7 @@ use std::fs;
 
 use boxide_fs::server::{HostFs, HostFsBuilder, PathPolicy};
 use boxide_fs::wire::{ROOT_INO, errno, linux_flags};
-use boxide_fs::{ConfinementError, RootConfinement};
+use boxide_fs::{RootPolicy, RootPolicyError};
 use boxide_proto::rbep::v1;
 use common::{call, expect_err};
 use tempfile::TempDir;
@@ -390,11 +390,11 @@ fn resolve_relative_rejects_absolute_path_across_multi_root_confinement() {
   let other_file = root_b.path().join("other.txt");
   fs::write(&other_file, b"from root b").unwrap();
 
-  let confinement = RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
-  let host_fs = HostFs::builder(root_a.path()).confinement(confinement).read_only(false).build().unwrap();
+  let root_policy = RootPolicy::new([root_a.path(), root_b.path()]).unwrap();
+  let host_fs = HostFs::builder(root_a.path()).root_policy(root_policy).read_only(false).build().unwrap();
 
   // Even though `other_file` is inside `root_b` (allowed by confinement),
   // `resolve_relative` must reject absolute paths so it cannot escape `root_a`.
   let err = host_fs.resolve_relative(&other_file).unwrap_err();
-  assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+  assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
 }

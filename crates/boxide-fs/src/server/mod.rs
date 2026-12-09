@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use boxide_proto::rbep::v1;
 
 use crate::capabilities::FsCapabilities;
-use crate::confinement::{ConfinementError, RootConfinement};
+use crate::root_policy::{RootPolicy, RootPolicyError};
 use crate::sync::lock;
 use crate::wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO, errno, fs_err};
 
@@ -36,7 +36,7 @@ use backend::PlatformFs;
 pub(super) struct HostFsInner {
   pub(super) backend: PlatformFs,
   pub(super) root_path: PathBuf,
-  pub(super) confinement: Option<RootConfinement>,
+  pub(super) root_policy: Option<RootPolicy>,
   pub(super) capabilities: FsCapabilities,
   pub(super) file_root: Option<v1::FsAttr>,
   pub(super) writable: bool,
@@ -93,21 +93,21 @@ impl HostFs {
     &self.inner.capabilities
   }
 
-  /// Resolve a path relative to this `HostFs` root while enforcing confinement.
-  pub fn resolve_relative(&self, rel: impl AsRef<Path>) -> Result<PathBuf, ConfinementError> {
+  /// Resolve a path relative to this `HostFs` root while enforcing the root policy.
+  pub fn resolve_relative(&self, rel: impl AsRef<Path>) -> Result<PathBuf, RootPolicyError> {
     let rel = rel.as_ref();
     if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_))) {
-      return Err(ConfinementError::EscapesRoot {
+      return Err(RootPolicyError::EscapesRoot {
         requested: rel.to_path_buf(),
         resolved: rel.to_path_buf(),
       });
     }
     let candidate = self.inner.root_path.join(rel);
-    if let Some(confinement) = &self.inner.confinement {
-      confinement.resolve(&candidate)
+    if let Some(root_policy) = &self.inner.root_policy {
+      root_policy.resolve(&candidate)
     } else {
-      let confinement = RootConfinement::new([self.inner.root_path.as_path()])?;
-      confinement.resolve(&candidate)
+      let root_policy = RootPolicy::new([self.inner.root_path.as_path()])?;
+      root_policy.resolve(&candidate)
     }
   }
 

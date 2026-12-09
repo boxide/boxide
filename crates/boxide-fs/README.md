@@ -4,7 +4,7 @@ Cross-platform host filesystem server, composable service/layer traits, symmetri
 
 ## Module Layout
 
-- Crate root — `FsBackend`, `FsLayer`, `FsBackendExt`, `FsTransport`, `ChannelTransport`, `StreamTransport`, `RootConfinement`, `FsCapabilities`, `rbep_cap`, `probe_case_sensitivity`, `Error`, `ErrorKind`, and `Result`.
+- Crate root — `FsBackend`, `FsLayer`, `FsBackendExt`, `FsTransport`, `ChannelTransport`, `StreamTransport`, `RootPolicy`, `RootPolicyError`, `FsCapabilities`, `rbep_cap`, `probe_case_sensitivity`, `Error`, `ErrorKind`, and `Result`.
 - `server` — Host-side RBEP v1 filesystem server (`HostFs`, `HostFsBuilder`, `PathPolicy`, `PathPolicyBuilder`) with platform-native backends for Linux (`openat2` + `F_OFD_*`), macOS/BSD (`openat` + `O_NOFOLLOW`), and Windows (`FILE_SHARE_DELETE` + `POSIX_SEMANTICS`), plus debounced host filesystem watching.
 - `client` — Platform-neutral multiplexed async RPC client (`FsClient`) with transparent session reconnection, metadata/directory/write-behind/prefetch caches, layered `MountOptions` + `CacheConfig`, and the Linux FUSE3 mount adapter (`BoxideFs`, `MountGuard`, `spawn_mount`, `MountOptions::mount_fuse`).
 - `wire` — Linux wire errno constants, open/lock flags, filename validation, and protocol constants (`ROOT_INO`, `DEFAULT_MAX_IO_BYTES`).
@@ -15,17 +15,17 @@ Cross-platform host filesystem server, composable service/layer traits, symmetri
 use std::time::Duration;
 use boxide_fs::client::{CacheConfig, FsClient, MountOptions};
 use boxide_fs::server::{HostFs, PathPolicy};
-use boxide_fs::{ChannelTransport, RootConfinement};
+use boxide_fs::{ChannelTransport, RootPolicy};
 use boxide_proto::rbep::v1;
 
 async fn demo(root: &std::path::Path) -> boxide_fs::Result<()> {
-  let confinement = RootConfinement::new([root])?;
+  let root_policy = RootPolicy::new([root])?;
   let policy = PathPolicy::builder()
     .exclude([".ssh", "**/.env.production"])
     .read_only(["readonly"])
     .build()?;
   let host_fs = HostFs::builder(root)
-    .confinement(confinement)
+    .root_policy(root_policy)
     .policy(policy)
     .writable(true)
     .build()?;

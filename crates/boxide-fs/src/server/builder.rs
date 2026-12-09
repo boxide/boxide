@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use boxide_proto::rbep::v1;
 
 use crate::capabilities::FsCapabilities;
-use crate::confinement::RootConfinement;
+use crate::root_policy::RootPolicy;
 use crate::wire::{FileName, ROOT_INO, errno, fs_err};
 
 use super::backend::PlatformFs;
@@ -18,7 +18,7 @@ pub struct HostFsBuilder {
   root: PathBuf,
   writable: bool,
   lock_mode: v1::FsLockMode,
-  confinement: Option<RootConfinement>,
+  root_policy: Option<RootPolicy>,
   policy: Option<PathPolicy>,
 }
 
@@ -29,7 +29,7 @@ impl HostFsBuilder {
       root: root.into(),
       writable: true,
       lock_mode: v1::FsLockMode::Local,
-      confinement: None,
+      root_policy: None,
       policy: None,
     }
   }
@@ -59,9 +59,9 @@ impl HostFsBuilder {
     self
   }
 
-  /// Validate `root` against an existing [`RootConfinement`] policy.
-  pub fn confinement(mut self, confinement: RootConfinement) -> Self {
-    self.confinement = Some(confinement);
+  /// Validate `root` against an existing [`RootPolicy`] boundary.
+  pub fn root_policy(mut self, root_policy: RootPolicy) -> Self {
+    self.root_policy = Some(root_policy);
     self
   }
 
@@ -73,13 +73,13 @@ impl HostFsBuilder {
 
   /// Open the backing filesystem and construct the [`HostFs`] server handle.
   pub fn build(self) -> crate::Result<HostFs> {
-    let (root, probed_caps, confinement) = if let Some(confinement) = self.confinement {
-      let canonical_root = confinement.resolve(&self.root)?;
+    let (root, probed_caps, root_policy) = if let Some(root_policy) = self.root_policy {
+      let canonical_root = root_policy.resolve(&self.root)?;
       let capabilities = FsCapabilities::probe(Some(&canonical_root)).map_err(|source| crate::Error::CapabilityProbe {
         path: canonical_root.clone(),
         source,
       })?;
-      (canonical_root, Some(capabilities), Some(confinement))
+      (canonical_root, Some(capabilities), Some(root_policy))
     } else {
       (self.root, None, None)
     };
@@ -143,7 +143,7 @@ impl HostFsBuilder {
       inner: Arc::new(HostFsInner {
         backend,
         root_path: root,
-        confinement,
+        root_policy,
         capabilities,
         file_root,
         writable: self.writable,

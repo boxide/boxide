@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use boxide_proto::rbep::v1;
 use thiserror::Error;
 
-use crate::confinement::ConfinementError;
+use crate::root_policy::RootPolicyError;
 use crate::wire::errno;
 
 /// Crate-wide result alias for `boxide-fs`.
@@ -23,7 +23,7 @@ pub enum ErrorKind {
   InvalidInput,
   ReadOnly,
   Unsupported,
-  Confinement,
+  RootPolicy,
   Protocol,
   Io,
 }
@@ -33,7 +33,7 @@ pub enum ErrorKind {
 #[non_exhaustive]
 pub enum Error {
   #[error(transparent)]
-  Confinement(#[from] ConfinementError),
+  RootPolicy(#[from] RootPolicyError),
 
   #[error("failed to probe filesystem capabilities for {path:?}: {source}")]
   CapabilityProbe {
@@ -67,7 +67,7 @@ impl Error {
   /// Coarse classification of this error.
   pub fn kind(&self) -> ErrorKind {
     match self {
-      Self::Confinement(_) => ErrorKind::Confinement,
+      Self::RootPolicy(_) => ErrorKind::RootPolicy,
       Self::CapabilityProbe { source, .. } | Self::Io(source) => kind_from_errno(crate::wire::io_error_to_linux_errno(source)),
       Self::Backend { errno: code, .. } => kind_from_errno(*code),
       Self::Protocol(_) => ErrorKind::Protocol,
@@ -77,7 +77,7 @@ impl Error {
   /// Corresponding Linux wire errno for this error.
   pub(crate) fn wire_errno(&self) -> i32 {
     match self {
-      Self::Confinement(_) => errno::EACCES,
+      Self::RootPolicy(_) => errno::EACCES,
       Self::CapabilityProbe { source, .. } | Self::Io(source) => crate::wire::io_error_to_linux_errno(source),
       Self::Backend { errno: code, .. } => *code,
       Self::Protocol(_) => errno::EPROTO,

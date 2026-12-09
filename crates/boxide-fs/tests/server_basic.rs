@@ -7,7 +7,7 @@ use std::fs;
 
 use boxide_fs::server::{HostFs, PathPolicy};
 use boxide_fs::wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO, errno, linux_flags};
-use boxide_fs::{ConfinementError, RootConfinement};
+use boxide_fs::{RootPolicy, RootPolicyError};
 use boxide_proto::rbep::v1;
 use common::{call, expect_err, req};
 use tempfile::TempDir;
@@ -18,8 +18,8 @@ fn host_fs_builds_mounted_reply_and_enforces_confinement() {
   let sub = dir.path().join("src");
   fs::create_dir_all(&sub).unwrap();
 
-  let confinement = RootConfinement::new([dir.path()]).unwrap();
-  let host_fs = HostFs::builder(dir.path()).confinement(confinement).read_only(false).build().unwrap();
+  let root_policy = RootPolicy::new([dir.path()]).unwrap();
+  let host_fs = HostFs::builder(dir.path()).root_policy(root_policy).read_only(false).build().unwrap();
   assert!(!host_fs.is_read_only());
 
   let mounted = host_fs.mounted_reply(v1::FsLockMode::Local);
@@ -31,7 +31,7 @@ fn host_fs_builds_mounted_reply_and_enforces_confinement() {
   assert_eq!(resolved, dunce::canonicalize(&sub).unwrap());
 
   let err = host_fs.resolve_relative("../outside").unwrap_err();
-  assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+  assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
 }
 
 #[test]

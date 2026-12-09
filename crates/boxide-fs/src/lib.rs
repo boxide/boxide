@@ -19,8 +19,8 @@
 //! - [`wire`]: Linux wire errno constants, open/lock flags, filename
 //!   validation, and protocol constants ([`wire::ROOT_INO`],
 //!   [`wire::DEFAULT_MAX_IO_BYTES`]).
-//! - Crate-root utilities: [`RootConfinement`] for canonical realpath
-//!   confinement, [`FsCapabilities`] and [`probe_case_sensitivity`] for mount
+//! - Crate-root utilities: [`RootPolicy`] for allowed-root boundary
+//!   enforcement, [`FsCapabilities`] and [`probe_case_sensitivity`] for mount
 //!   capability discovery, and [`Error`] / [`ErrorKind`] / [`Result`].
 //!
 //! # Quick Start
@@ -29,7 +29,7 @@
 //! use std::time::Duration;
 //! use boxide_fs::client::{CacheConfig, FsClient, MountOptions};
 //! use boxide_fs::server::{HostFs, PathPolicy};
-//! use boxide_fs::{ChannelTransport, FsBackend, FsBackendExt, FsCapabilities, FsLayer, RootConfinement};
+//! use boxide_fs::{ChannelTransport, FsBackend, FsBackendExt, FsCapabilities, FsLayer, RootPolicy};
 //! use boxide_proto::rbep::v1;
 //!
 //! struct PassThroughLayer;
@@ -55,14 +55,14 @@
 //!
 //! # fn main() -> boxide_fs::Result<()> {
 //! let dir = tempfile::tempdir()?;
-//! let confinement = RootConfinement::new([dir.path()])?;
+//! let root_policy = RootPolicy::new([dir.path()])?;
 //! let policy = PathPolicy::builder()
 //!   .exclude([".ssh", "**/.env.production"])
 //!   .read_only(["readonly"])
 //!   .build()?;
 //!
 //! let host_fs = HostFs::builder(dir.path())
-//!   .confinement(confinement)
+//!   .root_policy(root_policy)
 //!   .policy(policy)
 //!   .writable(true)
 //!   .build()?;
@@ -85,7 +85,7 @@
 
 mod capabilities;
 mod case_sensitivity;
-mod confinement;
+mod root_policy;
 mod error;
 mod lock_table;
 mod service;
@@ -98,7 +98,7 @@ pub mod wire;
 
 pub use capabilities::{FsCapabilities, rbep_cap};
 pub use case_sensitivity::probe_case_sensitivity;
-pub use confinement::{ConfinementError, RootConfinement};
+pub use root_policy::{RootPolicy, RootPolicyError};
 pub use error::{Error, ErrorKind, HostFsError, Result};
 pub use service::{FsBackend, FsBackendExt, FsLayer};
 pub use transport::{ChannelStream, ChannelTransport, ClientTransport, FsTransport, MappedStream, ServerTransport, StreamTransport};
