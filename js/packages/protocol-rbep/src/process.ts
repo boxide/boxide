@@ -1,6 +1,20 @@
+import type { MessageInitShape } from '@bufbuild/protobuf';
+
+import type { ExecStartSchema } from './generated/rbep/v1/exec_pb';
 import { StatusCode } from './generated/rbep/v1/session_pb';
-import { Refusal, SessionClosed } from './session';
-import type { ClientSession, ExecStreamHandle } from './client';
+import {
+  type ExecStreamHandle,
+  type ExecStreamHandlers,
+  Refusal,
+  SessionClosed,
+} from './sessionCore';
+
+export interface ExecSessionLike {
+  openExec: (
+    start: MessageInitShape<typeof ExecStartSchema>,
+    handlers: ExecStreamHandlers,
+  ) => ExecStreamHandle;
+}
 
 const textEncoder = new TextEncoder();
 
@@ -161,7 +175,7 @@ const closeError = (reason: { code: StatusCode; message: string }): Error =>
     : new Refusal(reason.code, reason.message || `stream closed (${reason.code})`);
 
 export function createExecProcess(
-  session: ClientSession,
+  session: ExecSessionLike,
   argv: string[],
   options: ExecOptions = {},
 ): ExecProcess {
@@ -277,7 +291,7 @@ export function createExecProcess(
 }
 
 export function createPtySession(
-  session: ClientSession,
+  session: ExecSessionLike,
   argv: string[] = [],
   options: PtyOptions = {},
 ): PtySession {

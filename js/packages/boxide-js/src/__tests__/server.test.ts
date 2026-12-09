@@ -2,9 +2,26 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { Errno, ExecutorServer, FsFileType, type PtyModule, StatusCode } from '../index';
+import {
+  creditedBytes,
+  encodeFrames,
+  Errno,
+  ExecutorServer,
+  FrameDecoder,
+  FrameSchema,
+  FsEventBatchSchema,
+  FsEventKind,
+  FsEventSchema,
+  FsFileType,
+  FsRequestSchema,
+  FsResponseSchema,
+  FsWatchControlSchema,
+  type PtyModule,
+  StatusCode,
+} from '../index';
 import { TestClient } from './client';
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -429,5 +446,90 @@ describe('fs', () => {
     expect(fresh.mounted.resumed).toBe(false);
     const stale = await third.fs(fresh.id, { case: 'getattr', value: { ino } });
     expect(stale.case === 'error' && stale.value.errno).toBe(Errno.ESTALE);
+  });
+
+  it('answers watchControl with ENOSYS when fs.watch is not supported', async () => {
+    const client = new TestClient(server());
+    await client.hello(['fs', 'fs.watch']);
+    const { id, mounted } = await mount(client, undefined, true);
+    expect(mounted.capabilities).not.toContain('fs.watch');
+
+    const reply = await client.fs(id, {
+      case: 'watchControl',
+      value: { debounceMs: 50, enabled: true },
+    });
+    expect(reply.case).toBe('error');
+    if (reply.case === 'error') {
+      expect(reply.value.errno).toBe(Errno.ENOSYS);
+      expect(reply.value.message).toContain('fs.watch');
+    }
+  });
+
+  it('round-trips FsWatchControl and unsolicited FsEventBatch frames', () => {
+    const control = create(FsWatchControlSchema, { debounceMs: 75, enabled: true });
+    const req = create(FsRequestSchema, {
+      body: { case: 'watchControl', value: control },
+      id: 42n,
+    });
+    const decodedReq = fromBinary(FsRequestSchema, toBinary(FsRequestSchema, req));
+    expect(decodedReq.id).toBe(42n);
+    expect(decodedReq.body.case).toBe('watchControl');
+    if (decodedReq.body.case === 'watchControl') {
+      expect(decodedReq.body.value.enabled).toBe(true);
+      expect(decodedReq.body.value.debounceMs).toBe(75);
+    }
+
+    const batch = create(FsEventBatchSchema, {
+      events: [
+        create(FsEventSchema, {
+          ino: 12n,
+          kind: FsEventKind.RENAME,
+          name: Buffer.from('b.txt'),
+          oldPath: Buffer.from('a.txt'),
+          parentIno: 1n,
+          path: Buffer.from('b.txt'),
+        }),
+        create(FsEventSchema, {
+          ino: 0n,
+          kind: FsEventKind.OVERFLOW,
+          name: new Uint8Array(),
+          oldPath: new Uint8Array(),
+          parentIno: 0n,
+          path: new Uint8Array(),
+        }),
+      ],
+      seq: 7n,
+    });
+    const resp = create(FsResponseSchema, {
+      body: { case: 'fsEvents', value: batch },
+      id: 0n,
+    });
+    const frame = create(FrameSchema, {
+      body: { case: 'fsResponse', value: resp },
+      stream: 1,
+    });
+    expect(creditedBytes(frame)).toBe(toBinary(FsResponseSchema, resp).length);
+    expect(creditedBytes(frame)).toBeGreaterThan(0);
+
+    const decoder = new FrameDecoder(() => 1024 * 1024);
+    const [decodedFrame] = decoder.push(encodeFrames([frame]));
+    expect(decodedFrame.stream).toBe(1);
+    expect(decodedFrame.body.case).toBe('fsResponse');
+    if (decodedFrame.body.case === 'fsResponse') {
+      expect(decodedFrame.body.value.id).toBe(0n);
+      expect(decodedFrame.body.value.body.case).toBe('fsEvents');
+      if (decodedFrame.body.value.body.case === 'fsEvents') {
+        expect(decodedFrame.body.value.body.value.seq).toBe(7n);
+        expect(decodedFrame.body.value.body.value.events).toHaveLength(2);
+        const [first, second] = decodedFrame.body.value.body.value.events;
+        expect(first.kind).toBe(FsEventKind.RENAME);
+        expect(Buffer.from(first.path).toString()).toBe('b.txt');
+        expect(Buffer.from(first.oldPath).toString()).toBe('a.txt');
+        expect(first.ino).toBe(12n);
+        expect(first.parentIno).toBe(1n);
+        expect(Buffer.from(first.name).toString()).toBe('b.txt');
+        expect(second.kind).toBe(FsEventKind.OVERFLOW);
+      }
+    }
   });
 });
