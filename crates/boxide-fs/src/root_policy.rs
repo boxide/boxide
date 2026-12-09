@@ -8,7 +8,8 @@ use thiserror::Error;
 
 /// Errors returned when validating or resolving paths against allowed roots.
 #[derive(Debug, Error)]
-pub enum ConfinementError {
+#[non_exhaustive]
+pub enum RootPolicyError {
   #[error("no allowed roots configured")]
   NoAllowedRoots,
 
@@ -36,17 +37,18 @@ pub enum ConfinementError {
 /// canonicalized root directories, rejecting `..` traversal and symlinks that
 /// point outside any allowed root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootConfinement {
+pub struct RootPolicy {
   roots: Vec<PathBuf>,
 }
 
-impl RootConfinement {
+impl RootPolicy {
   /// Build a confinement policy from one or more existing root directories.
   ///
-  /// Each root is canonicalized via `std::fs::canonicalize` so subsequent
+  /// Each root is canonicalized via `dunce::canonicalize` so subsequent
   /// prefix checks compare real filesystem paths (resolving `/var` -> `/private/var`
-  /// on macOS, drive/UNC prefixes on Windows, and symlinked parent directories).
-  pub fn new<I, P>(allowed_roots: I) -> Result<Self, ConfinementError>
+  /// on macOS, stripping `\\?\` verbatim prefixes on Windows, and resolving
+  /// symlinked parent directories).
+  pub fn new<I, P>(allowed_roots: I) -> Result<Self, RootPolicyError>
   where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
@@ -54,23 +56,23 @@ impl RootConfinement {
     let mut roots = Vec::new();
     for root in allowed_roots {
       let raw = root.as_ref();
-      let canonical = fs::canonicalize(raw).map_err(|source| ConfinementError::InvalidRoot {
+      let canonical = dunce::canonicalize(raw).map_err(|source| RootPolicyError::InvalidRoot {
         path: raw.to_path_buf(),
         source,
       })?;
-      let meta = fs::metadata(&canonical).map_err(|source| ConfinementError::InvalidRoot {
+      let meta = fs::metadata(&canonical).map_err(|source| RootPolicyError::InvalidRoot {
         path: canonical.clone(),
         source,
       })?;
       if !meta.is_dir() {
-        return Err(ConfinementError::RootNotDirectory(canonical));
+        return Err(RootPolicyError::RootNotDirectory(canonical));
       }
       if !roots.contains(&canonical) {
         roots.push(canonical);
       }
     }
     if roots.is_empty() {
-      return Err(ConfinementError::NoAllowedRoots);
+      return Err(RootPolicyError::NoAllowedRoots);
     }
     Ok(Self { roots })
   }
@@ -88,12 +90,12 @@ impl RootConfinement {
   ///   existing ancestor, rejecting any dangling symlink or `..` (`ParentDir`)
   ///   component encountered in the non-existent tail, then canonicalize the
   ///   ancestor, re-attach the normal tail segments, and verify containment.
-  pub fn resolve(&self, requested: &Path) -> Result<PathBuf, ConfinementError> {
+  pub fn resolve(&self, requested: &Path) -> Result<PathBuf, RootPolicyError> {
     let mut tail: Vec<OsString> = Vec::new();
     let mut cursor = requested.to_path_buf();
 
     loop {
-      match fs::canonicalize(&cursor) {
+      match dunce::canonicalize(&cursor) {
         Ok(canonical_ancestor) => {
           let mut resolved = canonical_ancestor;
           for part in tail.into_iter().rev() {
@@ -102,7 +104,7 @@ impl RootConfinement {
           return self.check_contained(requested, resolved);
         }
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-          return Err(ConfinementError::ResolveFailed(requested.to_path_buf(), err));
+          return Err(RootPolicyError::ResolveFailed(requested.to_path_buf(), err));
         }
         Err(_) => {
           // Reject any dangling symlink (at the leaf or an intermediate segment)
@@ -110,8 +112,8 @@ impl RootConfinement {
           if let Ok(meta) = fs::symlink_metadata(&cursor)
             && meta.file_type().is_symlink()
           {
-            let target = fs::read_link(&cursor).map_err(|err| ConfinementError::ResolveFailed(requested.to_path_buf(), err))?;
-            return Err(ConfinementError::EscapesRoot {
+            let target = fs::read_link(&cursor).map_err(|err| RootPolicyError::ResolveFailed(requested.to_path_buf(), err))?;
+            return Err(RootPolicyError::EscapesRoot {
               requested: requested.to_path_buf(),
               resolved: target,
             });
@@ -124,13 +126,13 @@ impl RootConfinement {
             Some(Component::Normal(name)) => tail.push(name.to_os_string()),
             Some(Component::CurDir) => {}
             Some(Component::ParentDir) => {
-              return Err(ConfinementError::EscapesRoot {
+              return Err(RootPolicyError::EscapesRoot {
                 requested: requested.to_path_buf(),
                 resolved: cursor,
               });
             }
             Some(Component::RootDir | Component::Prefix(_)) | None => {
-              return Err(ConfinementError::ResolveFailed(
+              return Err(RootPolicyError::ResolveFailed(
                 requested.to_path_buf(),
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor found"),
               ));
@@ -138,7 +140,7 @@ impl RootConfinement {
           }
 
           if !cursor.pop() {
-            return Err(ConfinementError::ResolveFailed(
+            return Err(RootPolicyError::ResolveFailed(
               requested.to_path_buf(),
               std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor found"),
             ));
@@ -148,11 +150,11 @@ impl RootConfinement {
     }
   }
 
-  fn check_contained(&self, requested: &Path, resolved: PathBuf) -> Result<PathBuf, ConfinementError> {
+  fn check_contained(&self, requested: &Path, resolved: PathBuf) -> Result<PathBuf, RootPolicyError> {
     if self.roots.iter().any(|root| resolved.starts_with(root)) {
       Ok(resolved)
     } else {
-      Err(ConfinementError::EscapesRoot {
+      Err(RootPolicyError::EscapesRoot {
         requested: requested.to_path_buf(),
         resolved,
       })
@@ -173,18 +175,18 @@ mod tests {
     let file = nested.join("hello.txt");
     fs::write(&file, b"hi").unwrap();
 
-    let confinement = RootConfinement::new([dir.path()]).unwrap();
-    let canonical_root = fs::canonicalize(dir.path()).unwrap();
+    let confinement = RootPolicy::new([dir.path()]).unwrap();
+    let canonical_root = dunce::canonicalize(dir.path()).unwrap();
 
     assert_eq!(confinement.resolve(dir.path()).unwrap(), canonical_root);
-    assert_eq!(confinement.resolve(&file).unwrap(), fs::canonicalize(&file).unwrap());
+    assert_eq!(confinement.resolve(&file).unwrap(), dunce::canonicalize(&file).unwrap());
   }
 
   #[test]
   fn allows_nonexistent_leaf_under_allowed_root() {
     let dir = TempDir::new().unwrap();
-    let confinement = RootConfinement::new([dir.path()]).unwrap();
-    let canonical_root = fs::canonicalize(dir.path()).unwrap();
+    let confinement = RootPolicy::new([dir.path()]).unwrap();
+    let canonical_root = dunce::canonicalize(dir.path()).unwrap();
 
     let target = dir.path().join("future").join("file.txt");
     let resolved = confinement.resolve(&target).unwrap();
@@ -199,11 +201,11 @@ mod tests {
     fs::create_dir_all(&root).unwrap();
     fs::write(&secret, b"top-secret").unwrap();
 
-    let confinement = RootConfinement::new([&root]).unwrap();
+    let confinement = RootPolicy::new([&root]).unwrap();
     let escape = root.join("..").join("secret.txt");
 
     let err = confinement.resolve(&escape).unwrap_err();
-    assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+    assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
   }
 
   #[test]
@@ -212,11 +214,11 @@ mod tests {
     let root = outer.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
 
-    let confinement = RootConfinement::new([&root]).unwrap();
+    let confinement = RootPolicy::new([&root]).unwrap();
     let escape = root.join("missing").join("..").join("..").join("secret.txt");
 
     let err = confinement.resolve(&escape).unwrap_err();
-    assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+    assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
   }
 
   #[cfg(unix)]
@@ -233,9 +235,9 @@ mod tests {
     let link = root.join("escape_link");
     symlink(&outside, &link).unwrap();
 
-    let confinement = RootConfinement::new([&root]).unwrap();
+    let confinement = RootPolicy::new([&root]).unwrap();
     let err = confinement.resolve(&link).unwrap_err();
-    assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+    assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
   }
 
   #[cfg(unix)]
@@ -250,9 +252,9 @@ mod tests {
     let link = root.join("dangling");
     symlink(outer.path().join("does-not-exist"), &link).unwrap();
 
-    let confinement = RootConfinement::new([&root]).unwrap();
+    let confinement = RootPolicy::new([&root]).unwrap();
     let err = confinement.resolve(&link).unwrap_err();
-    assert!(matches!(err, ConfinementError::EscapesRoot { .. }));
+    assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
   }
 
   #[test]
@@ -262,7 +264,7 @@ mod tests {
     let file_b = root_b.path().join("data.bin");
     fs::write(&file_b, b"ok").unwrap();
 
-    let confinement = RootConfinement::new([root_a.path(), root_b.path()]).unwrap();
-    assert_eq!(confinement.resolve(&file_b).unwrap(), fs::canonicalize(&file_b).unwrap());
+    let confinement = RootPolicy::new([root_a.path(), root_b.path()]).unwrap();
+    assert_eq!(confinement.resolve(&file_b).unwrap(), dunce::canonicalize(&file_b).unwrap());
   }
 }
