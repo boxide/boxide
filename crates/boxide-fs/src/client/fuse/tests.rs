@@ -156,13 +156,19 @@ async fn open_and_create_do_not_forward_posix_o_flags_as_fopen_flags() {
   assert_eq!(opened.flags, FopenFlags::FOPEN_DIRECT_IO, "a regular root must bypass the kernel's initially zero/stale size");
 
   drop(fs);
-  let _ = server.await;
+  server.await.expect("mock server task panicked");
 }
 
 #[tokio::test]
 async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
   if !Path::new("/dev/fuse").exists() {
     eprintln!("skipping live FUSE test: /dev/fuse not available");
+    return;
+  }
+  if let Err(err) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse")
+    && matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)
+  {
+    eprintln!("skipping live FUSE test: /dev/fuse inaccessible ({err})");
     return;
   }
 
@@ -202,19 +208,15 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
     ..Default::default()
   };
   let server = tokio::spawn(async move {
-    crate::server::HostFs::serve_stream(mount_req, ReceiverStream::new(server_req_rx), raw_resp_tx, crate::server::HostFs::open_mount).await;
+    crate::server::HostFs::serve_stream(mount_req, ReceiverStream::new(server_req_rx), raw_resp_tx, crate::server::HostFs::open_mount).await
   });
 
   let (uid, gid) = current_uid_gid();
   let config =
     MountConfig::new(mnt_dir.path().to_string_lossy().into_owned(), "local", host_dir.path().to_string_lossy().into_owned(), true, uid, gid);
-  let guard = match mount_with_stream(client_req_tx, ReceiverStream::new(client_resp_rx), config).await {
-    Ok(g) => g,
-    Err(err) => {
-      eprintln!("skipping live FUSE test: mount failed ({err:#})");
-      return;
-    }
-  };
+  let guard = mount_with_stream(client_req_tx, ReceiverStream::new(client_resp_rx), config)
+    .await
+    .expect("live FUSE mount should succeed once /dev/fuse is accessible");
 
   let mnt_hello = mnt_dir.path().join("hello.txt");
   let mnt_nested = mnt_dir.path().join("sub/dir/nested.txt");
@@ -335,7 +337,7 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
   guard.unmount().await.expect("unmount");
   forwarder.abort();
   resp_forwarder.abort();
-  server.abort();
+  server.await.expect("serve_stream task panicked").expect("serve_stream exited cleanly");
 }
 
 /// Empirical repro for F3: `InodeLedger` decouples kernel `nlookup` from
@@ -446,5 +448,5 @@ async fn repro_f18_remote_lock_handles_local_fh_without_ebadf() {
   assert_eq!(conflict.pid, 100);
 
   drop(fs);
-  let _ = server.await;
+  server.await.expect("mock server task panicked");
 }

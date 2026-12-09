@@ -8,6 +8,7 @@ use thiserror::Error;
 
 /// Errors returned when validating or resolving paths against allowed roots.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ConfinementError {
   #[error("no allowed roots configured")]
   NoAllowedRoots,

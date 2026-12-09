@@ -19,7 +19,7 @@ pub mod rbep_cap {
 }
 
 /// Real OS and mount capabilities reported in `rbep.v1.FsMounted.capabilities`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FsCapabilities {
   /// `fs.case-sensitive`: mount distinguishes filenames differing only in case.
   pub case_sensitive: bool,
@@ -76,6 +76,60 @@ impl FsCapabilities {
       prefetch_tree: true,
       watch: is_unix || is_windows,
     })
+  }
+
+  /// Set whether the mount distinguishes filenames differing only in case.
+  pub fn with_case_sensitive(mut self, case_sensitive: bool) -> Self {
+    self.case_sensitive = case_sensitive;
+    self
+  }
+
+  /// Set whether `FsSymlink` and `FsReadLink` are supported.
+  pub fn with_symlink(mut self, symlink: bool) -> Self {
+    self.symlink = symlink;
+    self
+  }
+
+  /// Set whether hard links (`FsLink`) are supported.
+  pub fn with_hard_link(mut self, hard_link: bool) -> Self {
+    self.hard_link = hard_link;
+    self
+  }
+
+  /// Set whether `FsRename` can atomically replace an open target file.
+  pub fn with_rename_replace_open(mut self, rename_replace_open: bool) -> Self {
+    self.rename_replace_open = rename_replace_open;
+    self
+  }
+
+  /// Set whether remote advisory byte-range locks are supported.
+  pub fn with_locks(mut self, locks: bool) -> Self {
+    self.locks = locks;
+    self
+  }
+
+  /// Set whether `chown` (`FsSetAttr.uid` / `gid`) is permitted.
+  pub fn with_ownership(mut self, ownership: bool) -> Self {
+    self.ownership = ownership;
+    self
+  }
+
+  /// Set whether compound operations such as `FsCreateAndWrite` are supported.
+  pub fn with_compound(mut self, compound: bool) -> Self {
+    self.compound = compound;
+    self
+  }
+
+  /// Set whether batched `FsPrefetchTree` is supported.
+  pub fn with_prefetch_tree(mut self, prefetch_tree: bool) -> Self {
+    self.prefetch_tree = prefetch_tree;
+    self
+  }
+
+  /// Set whether host-pushed `FsEventBatch` change notifications are supported.
+  pub fn with_watch(mut self, watch: bool) -> Self {
+    self.watch = watch;
+    self
   }
 
   /// Convert enabled capabilities into canonical RBEP §7 capability strings.

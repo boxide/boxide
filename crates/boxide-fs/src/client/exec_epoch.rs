@@ -225,3 +225,61 @@ impl ExecEpochCursor {
     false
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::client::MountConfig;
+
+// mounts on the same executor whose target path overlaps `cwd`.
+#[test]
+fn exec_epoch_scopes_invalidation_to_overlapping_mount_and_executor() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let log = tmp.path().join("fs-epoch");
+  init_exec_epoch_at(&log);
+
+  let workspace = ExecEpochCursor::new(&log, "local", "/Users/dev/project", true);
+  let plugin_cfg = ExecEpochCursor::new(&log, "local", "/Users/dev/.config/boxide-remote-agent/claude", true);
+  let other_exec = ExecEpochCursor::new(&log, "docker", "/Users/dev/project", false);
+
+  // Initially clean.
+  assert!(!workspace.poll_should_invalidate());
+  assert!(!plugin_cfg.poll_should_invalidate());
+  assert!(!other_exec.poll_should_invalidate());
+
+  // A routed command in the workspace invalidates only the workspace mount.
+  record_exec_epoch_at(&log, "local", "/Users/dev/project/crates/core");
+  assert!(workspace.poll_should_invalidate());
+  assert!(!workspace.poll_should_invalidate(), "cursor advances after polling");
+  assert!(!plugin_cfg.poll_should_invalidate(), "unrelated plugin/config mount must stay warm");
+  assert!(!other_exec.poll_should_invalidate(), "different executor must not invalidate");
+
+  // A command running inside the plugin/config mount invalidates only that mount.
+  record_exec_epoch_at(&log, "local", "/Users/dev/.config/boxide-remote-agent/claude/plugins");
+  assert!(!workspace.poll_should_invalidate());
+  assert!(plugin_cfg.poll_should_invalidate());
+
+  // Path boundary safety: `/Users/dev/project-two` must NOT overlap `/Users/dev/project`.
+  assert!(!paths_overlap("/Users/dev/project", "/Users/dev/project-two", false));
+  assert!(paths_overlap("/Users/dev/project", "/Users/dev/project/sub", false));
+  assert!(paths_overlap("/Users/dev/project/sub", "/Users/dev/project", false));
+  assert!(paths_overlap("/Users/Dev/Project", "/users/dev/project/sub", true));
+  assert!(!paths_overlap("/Users/Dev/Project", "/users/dev/project/sub", false));
+}
+
+
+#[test]
+fn repro_f6_exec_epoch_cursor_matches_executor_cwd_on_non_identity_mount() {
+  let dir = tempfile::tempdir().unwrap();
+  let epoch_path = dir.path().join("exec-epoch");
+  // Mount where actor target (/home/agent/workspace) != executor source (/srv/host/project).
+  let config = MountConfig::new("/home/agent/workspace", "build", "/srv/host/project", true, 1000, 1000);
+  let cursor = ExecEpochCursor::with_source(&epoch_path, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
+  record_exec_epoch_at(&epoch_path, "build", "/srv/host/project/sub");
+  assert!(
+    cursor.poll_should_invalidate(),
+    "routed command in executor-space /srv/host/project/sub failed to invalidate non-identity mount targeting /home/agent/workspace"
+  );
+}
+
+}

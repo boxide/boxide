@@ -30,6 +30,7 @@ pub enum ErrorKind {
 
 /// Errors returned by `boxide-fs` server and client operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
   #[error(transparent)]
   Confinement(#[from] ConfinementError),
@@ -74,7 +75,7 @@ impl Error {
   }
 
   /// Corresponding Linux wire errno for this error.
-  pub fn wire_errno(&self) -> i32 {
+  pub(crate) fn wire_errno(&self) -> i32 {
     match self {
       Self::Confinement(_) => errno::EACCES,
       Self::CapabilityProbe { source, .. } | Self::Io(source) => crate::wire::io_error_to_linux_errno(source),
@@ -84,7 +85,7 @@ impl Error {
   }
 
   /// Convert this error into a wire `rbep.v1.FsError`.
-  pub fn into_fs_error(self) -> v1::FsError {
+  pub(crate) fn into_fs_error(self) -> v1::FsError {
     match self {
       Self::Backend {
         errno: code,

@@ -1,12 +1,14 @@
-//! FUSE3 mount lifecycle: mountpoint preparation, [`MountGuard`], [`spawn_mount`],
-//! [`mount_with_stream`], and [`detach`].
+//! FUSE3 mount lifecycle: [`MountGuard`], [`spawn_mount`], and [`mount_with_stream`].
 
-use std::ffi::CString;
-use std::path::{Path, PathBuf};
+mod target;
+
+pub(crate) use target::detach;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use boxide_proto::rbep::v1::{FsFileType, FsLockMode, FsMounted, FsRequest, FsResponse};
 use fuser::{Config, MountOption, Session, SessionACL};
 use tokio::sync::{mpsc, oneshot};
@@ -18,111 +20,16 @@ use super::bridge::FuserBridge;
 use crate::client::MountConfig;
 use crate::client::rpc::FsRpcClient;
 
-/// Prepare a mount point without replacing or truncating existing content.
-pub(super) mod target {
-  use super::*;
-
-  fn create_mount_target(target: &Path, uid: u32, gid: u32) -> Result<()> {
-    if target.exists() {
-      return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut cur = target.to_path_buf();
-    while !cur.exists() {
-      missing.push(cur.clone());
-      match cur.parent() {
-        Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p.to_path_buf(),
-        _ => break,
-      }
-    }
-    std::fs::create_dir_all(target).with_context(|| format!("cannot create mount point {}", target.display()))?;
-    for dir in missing.into_iter().rev() {
-      if let Err(err) = std::os::unix::fs::chown(&dir, Some(uid), Some(gid))
-        && err.kind() != std::io::ErrorKind::PermissionDenied
-      {
-        return Err(err).with_context(|| format!("cannot set mount point ownership on {}", PathBuf::from(&dir).display()));
-      }
-    }
-    Ok(())
-  }
-
-  pub(crate) fn prepare(target: &Path, kind: FsFileType, uid: u32, gid: u32) -> Result<()> {
-    match kind {
-      FsFileType::Directory => {
-        // Fast path: when the directory mountpoint already exists (including
-        // symlinks to existing directories), skip ancestor walks and a second
-        // `stat` syscall.
-        if std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()) {
-          return Ok(());
-        }
-        create_mount_target(target, uid, gid)?;
-      }
-      FsFileType::Regular => {
-        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-          create_mount_target(parent, uid, gid)?;
-        }
-        use std::os::unix::fs::OpenOptionsExt as _;
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(target) {
-          Ok(file) => {
-            if let Err(err) = std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
-              && err.kind() != std::io::ErrorKind::PermissionDenied
-            {
-              return Err(err).context("cannot set mount point ownership");
-            }
-          }
-          Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-          Err(err) => return Err(err).with_context(|| format!("cannot create mount point {}", target.display())),
-        }
-      }
-      _ => anyhow::bail!("mount source must be a directory or regular file"),
-    }
-    let metadata = if kind == FsFileType::Directory {
-      std::fs::metadata(target)
-    } else {
-      std::fs::symlink_metadata(target)
-    }
-    .with_context(|| format!("cannot inspect mount point {}", target.display()))?;
-    ensure!(
-      match kind {
-        FsFileType::Directory => metadata.is_dir(),
-        FsFileType::Regular => metadata.is_file(),
-        _ => false,
-      },
-      "mount point {} must be a {} (symlinks are not accepted)",
-      target.display(),
-      if kind == FsFileType::Regular {
-        "regular file"
-      } else {
-        "directory"
-      }
-    );
-    Ok(())
-  }
-}
-
-/// Detaches the FUSE mount at `target` so the kernel stops forwarding requests
-/// and the serving session exits cleanly.
-pub(crate) fn detach(target: &str) -> Result<()> {
-  let target = target.trim_end_matches('/');
-  let c_target = CString::new(target).context("mount target contains NUL")?;
-  let rc = unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
-  if rc == 0 {
-    return Ok(());
-  }
-  let err = std::io::Error::last_os_error();
-  if err.raw_os_error() == Some(libc::EPERM) {
-    let status = std::process::Command::new("fusermount3").args(["-u", "-z", target]).status().context("cannot run fusermount3")?;
-    ensure!(status.success(), "fusermount3 -u -z {target}: {status}");
-    return Ok(());
-  }
-  Err(anyhow::anyhow!("cannot detach {target}: {err}"))
-}
-
 /// Handle to a running FUSE3 mount.
+///
+/// Dropping the guard cancels the mount session asynchronously. Call
+/// [`MountGuard::unmount`] for an orderly shutdown that waits for the kernel
+/// session to flush and exit.
+#[must_use = "dropping a MountGuard immediately cancels and tears down the FUSE mount"]
 pub struct MountGuard {
   target: String,
   cancel: CancellationToken,
-  task: JoinHandle<()>,
+  task: JoinHandle<Result<()>>,
 }
 
 impl MountGuard {
@@ -131,17 +38,18 @@ impl MountGuard {
     &self.target
   }
 
-  /// Triggers an orderly unmount and waits for the FUSE session task to exit.
+  /// Triggers an orderly unmount and waits for the FUSE session task to exit,
+  /// propagating any session error or task panic.
   pub async fn unmount(mut self) -> Result<()> {
     self.cancel.cancel();
-    let _ = (&mut self.task).await;
-    Ok(())
+    (&mut self.task).await.with_context(|| format!("FUSE3 mount task at {} panicked", self.target))?
   }
 
   /// Waits for the FUSE session task to exit (either because the mount was
-  /// detached externally or because the underlying stream was cancelled).
-  pub async fn wait(mut self) {
-    let _ = (&mut self.task).await;
+  /// detached externally, the underlying stream was cancelled, or `session.run()`
+  /// exited with an error), propagating any terminal error or task panic.
+  pub async fn wait(mut self) -> Result<()> {
+    (&mut self.task).await.with_context(|| format!("FUSE3 mount task at {} panicked", self.target))?
   }
 }
 
@@ -171,7 +79,7 @@ fn build_mount_config(config: &MountConfig, allow_other: bool) -> Config {
 }
 
 /// Mounts a workspace over an existing [`FsRpcClient`], performing the initial
-/// `FsMount` handshake and monitoring `client.cancelled()` for automatic
+/// `FsMount` handshake and monitoring client cancellation for automatic
 /// unmount on disconnect or `FsForceUnmount`.
 pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut config: MountConfig) -> Result<MountGuard> {
   let root = mounted.root.as_ref().context("FsMount did not return root attributes")?;
@@ -251,7 +159,7 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut confi
     })
     .context("failed to spawn FUSE3 session thread")?;
 
-  let client_cancel = client.cancelled();
+  let client_cancel = client.cancel_token();
   // Separate token for orderly `MountGuard::unmount()` so we unmount the kernel
   // FUSE session FIRST while `FsRpcClient` is still alive to flush dirty
   // writeback pages, and only cancel `client_cancel` afterward.
@@ -284,23 +192,34 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mounted: FsMounted, mut confi
 
     tokio::select! {
       res = &mut done_rx => {
-        match res {
-          Ok(Ok(())) => tracing::debug!("FUSE3 session at {target_for_task} exited"),
-          Ok(Err(err)) => tracing::warn!("FUSE3 session at {target_for_task} exited with error: {err}"),
-          Err(_) => tracing::warn!("FUSE3 session thread at {target_for_task} terminated unexpectedly"),
-        }
         client_cancel.cancel();
+        match res {
+          Ok(Ok(())) => {
+            tracing::debug!("FUSE3 session at {target_for_task} exited");
+            Ok(())
+          }
+          Ok(Err(err)) => {
+            tracing::warn!("FUSE3 session at {target_for_task} exited with error: {err}");
+            Err(err).with_context(|| format!("FUSE3 session at {target_for_task} exited with error"))
+          }
+          Err(_) => {
+            tracing::warn!("FUSE3 session thread at {target_for_task} terminated unexpectedly");
+            anyhow::bail!("FUSE3 session thread at {target_for_task} terminated unexpectedly")
+          }
+        }
       }
       _ = unmount_cancel.cancelled() => {
         tracing::info!("unmounting FUSE3 at {target_for_task} (orderly unmount)");
-        run_unmount(unmounter, target_for_task).await;
+        run_unmount(unmounter, target_for_task.clone()).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
         client_cancel.cancel();
+        Ok(())
       }
       _ = client_cancel.cancelled() => {
         tracing::info!("unmounting FUSE3 at {target_for_task} after session cancellation");
-        run_unmount(unmounter, target_for_task).await;
+        run_unmount(unmounter, target_for_task.clone()).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
+        Ok(())
       }
     }
   });

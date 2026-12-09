@@ -4,9 +4,12 @@
 //! every filesystem request asynchronously onto the Tokio runtime so the
 //! `/dev/fuse` reader loop never blocks on network RPCs.
 
+mod attr;
 mod bridge;
+mod events;
 pub(crate) mod hybrid_tmp;
 mod mount;
+mod prefetch;
 #[cfg(test)]
 mod tests;
 
@@ -17,18 +20,20 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
 
 use boxide_proto::rbep::v1::{
-  FsAttr, FsCreate, FsEventKind, FsFileType, FsForgetItem, FsGetLock, FsLockMode, FsLockRange, FsRename, FsSetAttr, FsSetLock,
+  FsAttr, FsCreate, FsFileType, FsForgetItem, FsGetLock, FsLockMode, FsLockRange, FsRename, FsSetAttr, FsSetLock,
 };
 use bytes::Bytes;
-use fuser::{Errno, FileAttr, FileType, FopenFlags, INodeNo, Notifier, OpenAccMode, OpenFlags, RenameFlags, TimeOrNow};
-use tokio::sync::{Notify, Semaphore};
+use fuser::{FileAttr, FopenFlags, Notifier, OpenAccMode, OpenFlags, RenameFlags, TimeOrNow};
+use tokio::sync::Notify;
 
+use self::attr::{CreateReply, DirItem, EntryReply, LockInfo, OpenReply, StatFsInfo, time_or_now_to_unix, to_fuser_errno};
 use self::bridge::{posix_lock_type_to_proto, proto_lock_type_to_posix};
-use self::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, LocalKind, RenameOutcome};
+use self::prefetch::spawn_metadata_prefetch;
+use self::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, RenameOutcome};
 use crate::client::MountConfig;
 use crate::client::cache::dir::{DirCache, PrefetchGate};
 use crate::client::cache::inode_ledger::InodeLedger;
@@ -41,7 +46,7 @@ use crate::client::exec_epoch::{EXEC_EPOCH_PATH, ExecEpochCursor};
 use crate::client::rpc::FsRpcClient;
 use crate::lock_table::LockTable;
 use crate::sync::lock;
-use crate::wire::{ROOT_INO, errno, linux_flags, mode_bits};
+use crate::wire::{errno, linux_flags, mode_bits};
 
 /// Result type for internal async filesystem operations (raw Linux errno).
 type FsResult<T> = std::result::Result<T, i32>;
@@ -52,226 +57,6 @@ const MAX_WRITE_BYTES: u32 = 1024 * 1024;
 const MAX_BACKGROUND_REQUESTS: u16 = 64;
 /// Congestion threshold (75% of `MAX_BACKGROUND_REQUESTS`).
 const CONGESTION_THRESHOLD: u16 = 48;
-/// Maximum directory depth requested in a single batched `PrefetchTree` RPC.
-const PREFETCH_TREE_MAX_DEPTH: u32 = 5;
-/// Maximum directories requested in a single batched `PrefetchTree` RPC.
-const PREFETCH_TREE_MAX_DIRS: u32 = 3500;
-/// Fallback depth when the executor does not support `PrefetchTree`.
-const PREFETCH_FALLBACK_MAX_DEPTH: usize = 2;
-/// Maximum concurrent `ReadDirPlus` RPCs during fallback metadata prefetch.
-const PREFETCH_CONCURRENCY: usize = 16;
-/// Maximum number of directories warmed during fallback prefetch.
-const PREFETCH_FALLBACK_MAX_DIRS: usize = 256;
-
-/// Directory names skipped during background metadata prefetch to avoid
-/// warming huge dependency trees. (`.git` top-level is allowed and its heavy
-/// internal subtrees are filtered on the executor.)
-const PREFETCH_SKIP_DIRS: &[&str] = &[
-  "node_modules",
-  "target",
-  "dist",
-  "build",
-  ".next",
-  ".cache",
-  "__pycache__",
-  ".venv",
-  "vendor",
-];
-
-fn to_fuser_errno(code: i32) -> Errno {
-  if code > 0 {
-    Errno::from_i32(code)
-  } else {
-    Errno::EIO
-  }
-}
-
-fn system_time_from_unix(sec: i64, nsec: u32) -> SystemTime {
-  if sec >= 0 {
-    UNIX_EPOCH.checked_add(Duration::new(sec as u64, nsec)).unwrap_or(UNIX_EPOCH)
-  } else {
-    UNIX_EPOCH
-      .checked_sub(Duration::new(sec.unsigned_abs(), 0))
-      .and_then(|t| t.checked_add(Duration::from_nanos(u64::from(nsec))))
-      .unwrap_or(UNIX_EPOCH)
-  }
-}
-
-fn system_time_to_unix(time: SystemTime) -> (i64, u32) {
-  match time.duration_since(UNIX_EPOCH) {
-    Ok(d) => (d.as_secs().min(i64::MAX as u64) as i64, d.subsec_nanos()),
-    Err(e) => {
-      let d = e.duration();
-      let secs = d.as_secs().min(i64::MAX as u64) as i64;
-      let nanos = d.subsec_nanos();
-      if nanos == 0 {
-        (-secs, 0)
-      } else {
-        (-secs - 1, 1_000_000_000 - nanos)
-      }
-    }
-  }
-}
-
-fn time_or_now_to_unix(t: TimeOrNow) -> (i64, u32) {
-  match t {
-    TimeOrNow::SpecificTime(st) => system_time_to_unix(st),
-    TimeOrNow::Now => system_time_to_unix(SystemTime::now()),
-  }
-}
-
-/// Spawns a bounded metadata prefetcher right after mount initialization.
-#[allow(clippy::too_many_arguments)]
-fn spawn_metadata_prefetch(
-  runtime: &tokio::runtime::Handle,
-  client: Arc<FsRpcClient>,
-  ledger: Arc<InodeLedger>,
-  dir_cache: Arc<DirCache>,
-  _small_files: Arc<SmallFileCache>,
-  meta_cache: Arc<MetadataCache>,
-  prefetch_gate: Arc<PrefetchGate>,
-  case_insensitive: bool,
-  ttl: Duration,
-) {
-  let cancel = client.cancelled();
-  prefetch_gate.begin();
-  runtime.spawn(async move {
-    if cancel.is_cancelled() {
-      prefetch_gate.finish();
-      return;
-    }
-    let meta_seq = meta_cache.current_seq();
-    let dir_seq = dir_cache.current_seq();
-    let fetch_epoch = client.session_epoch();
-    let skip_names: Vec<String> = PREFETCH_SKIP_DIRS.iter().map(|&s| s.to_owned()).collect();
-    match client.prefetch_tree(ROOT_INO, PREFETCH_TREE_MAX_DEPTH, PREFETCH_TREE_MAX_DIRS, skip_names).await {
-      Ok(reply) => {
-        if !cancel.is_cancelled() {
-          let shed = ledger.record_server_refs_batch(fetch_epoch, reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| e.ino)));
-          if !shed.is_empty() && client.session_epoch() == fetch_epoch {
-            let _ = client.forget(shed).await;
-          }
-          meta_cache.insert_from_dirs_fenced(&reply.dirs, meta_seq);
-          dir_cache.insert_prefetched_tree_fenced(reply.dirs, case_insensitive, dir_seq).await;
-        }
-        prefetch_gate.finish();
-        return;
-      }
-      Err(code) => {
-        prefetch_gate.finish();
-        tracing::debug!("PrefetchTree unavailable (errno {code}); falling back to shallow per-dir prefetch");
-      }
-    }
-
-    let sem = Arc::new(Semaphore::new(PREFETCH_CONCURRENCY));
-    let fetched = Arc::new(AtomicUsize::new(0));
-    let mut frontier: Vec<u64> = vec![ROOT_INO];
-
-    for depth in 0..=PREFETCH_FALLBACK_MAX_DEPTH {
-      if frontier.is_empty() || cancel.is_cancelled() || fetched.load(Ordering::Relaxed) >= PREFETCH_FALLBACK_MAX_DIRS {
-        break;
-      }
-      let mut handles = Vec::with_capacity(frontier.len());
-      for dir_ino in frontier.drain(..) {
-        if cancel.is_cancelled() || fetched.fetch_add(1, Ordering::Relaxed) >= PREFETCH_FALLBACK_MAX_DIRS {
-          break;
-        }
-        let sem = Arc::clone(&sem);
-        let client = Arc::clone(&client);
-        let ledger = Arc::clone(&ledger);
-        let dir_cache = Arc::clone(&dir_cache);
-        let cancel = cancel.clone();
-        handles.push(tokio::spawn(async move {
-          let Ok(_permit) = sem.acquire_owned().await else {
-            return Vec::new();
-          };
-          if cancel.is_cancelled() {
-            return Vec::new();
-          }
-          let Ok(entries) = dir_cache.load_entries(&client, &ledger, dir_ino, case_insensitive, ttl).await else {
-            return Vec::new();
-          };
-          if depth >= PREFETCH_FALLBACK_MAX_DEPTH {
-            return Vec::new();
-          }
-          entries
-            .into_iter()
-            .filter_map(|e| {
-              let kind = e.attr.as_ref().and_then(|a| FsFileType::try_from(a.kind).ok())?;
-              let entry_name = String::from_utf8_lossy(&e.name);
-              if kind == FsFileType::Directory && e.ino > ROOT_INO && !PREFETCH_SKIP_DIRS.contains(&entry_name.as_ref()) {
-                Some(e.ino)
-              } else {
-                None
-              }
-            })
-            .collect::<Vec<u64>>()
-        }));
-      }
-
-      let mut next_frontier = Vec::new();
-      for handle in handles {
-        if let Ok(children) = handle.await {
-          next_frontier.extend(children);
-        }
-      }
-      frontier = next_frontier;
-    }
-  });
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LockInfo {
-  start: u64,
-  end: u64,
-  typ: i32,
-  pid: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StatFsInfo {
-  blocks: u64,
-  bfree: u64,
-  bavail: u64,
-  files: u64,
-  ffree: u64,
-  bsize: u32,
-  namelen: u32,
-  frsize: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct EntryReply {
-  ttl: Duration,
-  attr: FileAttr,
-  generation: u64,
-  session_epoch: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OpenReply {
-  fh: u64,
-  flags: FopenFlags,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CreateReply {
-  ttl: Duration,
-  attr: FileAttr,
-  generation: u64,
-  fh: u64,
-  flags: FopenFlags,
-  session_epoch: u64,
-}
-
-struct DirItem {
-  ino: u64,
-  generation: u64,
-  offset: u64,
-  name: OsString,
-  attr: FileAttr,
-  session_epoch: u64,
-}
 
 /// Maximum cached symlink targets per mount.
 const READLINK_CACHE_MAX_ENTRIES: usize = 8192;
@@ -357,251 +142,12 @@ impl BoxideFs {
     }
   }
 
-  /// Collects all currently known remote inode numbers from both the ledger and
-  /// metadata cache so `OVERFLOW` / reconnect can explicitly invalidate their
-  /// kernel attributes and `FOPEN_KEEP_CACHE` pages on every Linux kernel.
-  fn snapshot_known_inodes(ledger: &InodeLedger, meta_cache: &MetadataCache) -> Vec<u64> {
-    let mut set: HashSet<u64> = ledger.snapshot_inodes().into_iter().collect();
-    set.extend(meta_cache.snapshot_inodes());
-    set.insert(ROOT_INO);
-    set.into_iter().collect()
-  }
-
-  /// Spawns the host-event consumer task that applies live [`FsEventBatch`]
-  /// invalidations to both user-space caches and the Linux kernel FUSE cache
-  /// via [`Notifier`].
-  fn spawn_event_consumer(&self, runtime: &tokio::runtime::Handle, notifier: Notifier) {
-    let notifier = Arc::new(notifier);
-    let _ = self.notifier.set(Arc::clone(&notifier));
-    if !self.config.watch_supported {
-      return;
-    }
-    let Some(mut events_rx) = self.client.take_events_rx() else {
-      return;
-    };
-    let cancel = self.client.cancelled();
-    let meta_cache = Arc::clone(&self.meta_cache);
-    let neg_cache = Arc::clone(&self.neg_cache);
-    let dir_cache = Arc::clone(&self.dir_cache);
-    let small_files = Arc::clone(&self.small_files);
-    let prefetcher = Arc::clone(&self.prefetcher);
-    let ledger = Arc::clone(&self.ledger);
-    let readlink_cache = Arc::clone(&self.readlink_cache);
-    let statfs_cache = Arc::clone(&self.statfs_cache);
-
-    runtime.spawn(async move {
-      let mut inc_epoch_logged = false;
-      loop {
-        let batch = tokio::select! {
-          b = events_rx.recv() => match b {
-            Some(batch) => batch,
-            None => break,
-          },
-          () = cancel.cancelled() => break,
-        };
-        let has_overflow = batch.events.iter().any(|ev| ev.kind == FsEventKind::Overflow as i32);
-        let known_inodes = if has_overflow {
-          Self::snapshot_known_inodes(&ledger, &meta_cache)
-        } else {
-          Vec::new()
-        };
-        // Recover missing `ev.ino == 0` from `meta_cache` BEFORE `apply_event_batch`
-        // evicts the lookup entry, so `small_files`, `prefetcher`, and the kernel
-        // `Notifier` can still invalidate the file's data cache.
-        let resolved_inos: Vec<u64> = if has_overflow {
-          Vec::new()
-        } else {
-          batch
-            .events
-            .iter()
-            .map(|ev| {
-              if ev.ino != 0 {
-                ev.ino
-              } else if ev.parent_ino != 0 && !ev.name.is_empty() {
-                let ev_name = String::from_utf8_lossy(&ev.name);
-                meta_cache.lookup_cached_ino(ev.parent_ino, &ev_name).unwrap_or(0)
-              } else {
-                0
-              }
-            })
-            .collect()
-        };
-
-        if meta_cache.apply_event_batch(&batch) {
-          neg_cache.clear();
-          dir_cache.clear_local().await;
-          small_files.clear().await;
-          prefetcher.clear().await;
-          lock(&readlink_cache).clear();
-          *lock(&statfs_cache) = None;
-          let notifier = Arc::clone(&notifier);
-          let res = tokio::task::spawn_blocking(move || {
-            let inc_res = notifier.inc_epoch();
-            // `FUSE_NOTIFY_INC_EPOCH` requires Linux 6.17+ (FUSE ABI 7.44) and
-            // only invalidates dentries, NOT `FOPEN_KEEP_CACHE` file page caches.
-            // Explicitly invalidate every tracked inode's attrs + page cache so
-            // `OVERFLOW` is sound on all Linux kernels.
-            for ino in known_inodes {
-              let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
-            }
-            inc_res
-          })
-          .await;
-          if let Ok(Err(err)) = res
-            && !inc_epoch_logged
-          {
-            inc_epoch_logged = true;
-            tracing::debug!("FUSE_NOTIFY_INC_EPOCH unavailable on this kernel ({err}); using explicit inval_inode sweep");
-          }
-          continue;
-        }
-        let mut kernel_ops: Vec<(FsEventKind, u64, u64, String)> = Vec::with_capacity(batch.events.len());
-        for (ev, &ino) in batch.events.iter().zip(resolved_inos.iter()) {
-          let kind = FsEventKind::try_from(ev.kind).unwrap_or(FsEventKind::Unspecified);
-          let ev_name = String::from_utf8_lossy(&ev.name);
-          if ino != 0 {
-            small_files.invalidate(ino).await;
-            prefetcher.invalidate_inode(ino).await;
-            lock(&readlink_cache).remove(&ino);
-          }
-          if ev.parent_ino != 0 && !ev_name.is_empty() {
-            neg_cache.invalidate(ev.parent_ino, &ev_name);
-          }
-          let dir_changed = matches!(kind, FsEventKind::Create | FsEventKind::Remove | FsEventKind::Rename) || ino == 0;
-          if dir_changed && ev.parent_ino != 0 {
-            dir_cache.invalidate_dir(ev.parent_ino).await;
-          }
-          kernel_ops.push((kind, ino, ev.parent_ino, ev_name.into_owned()));
-        }
-        if !kernel_ops.is_empty() {
-          let notifier = Arc::clone(&notifier);
-          let _ = tokio::task::spawn_blocking(move || {
-            let mut invalidated_parents = HashSet::new();
-            for (kind, ino, parent_ino, name) in kernel_ops {
-              if ino != 0 {
-                // offset = 0, len = 0 invalidates both attributes and all
-                // cached page-cache data for this inode.
-                let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
-              }
-              if parent_ino != 0 && !name.is_empty() {
-                let name_os = OsStr::new(&name);
-                if kind == FsEventKind::Remove && ino != 0 {
-                  let _ = notifier.delete(INodeNo(parent_ino), INodeNo(ino), name_os);
-                } else {
-                  let _ = notifier.inval_entry(INodeNo(parent_ino), name_os);
-                }
-              }
-              if (matches!(kind, FsEventKind::Create | FsEventKind::Remove | FsEventKind::Rename) || ino == 0)
-                && parent_ino != 0
-                && invalidated_parents.insert(parent_ino)
-              {
-                // Invalidate parent dir attributes + FOPEN_CACHE_DIR pages.
-                let _ = notifier.inval_inode(INodeNo(parent_ino), 0, 0);
-              }
-            }
-          })
-          .await;
-        }
-      }
-    });
-  }
-
-  async fn sync_epoch(&self) {
-    let epoch = self.client.session_epoch();
-    let prev = self.last_epoch.load(Ordering::Acquire);
-    if epoch != prev && self.last_epoch.compare_exchange(prev, epoch, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-      let known_inodes = Self::snapshot_known_inodes(&self.ledger, &self.meta_cache);
-      self.ledger.reset();
-      self.neg_cache.clear();
-      self.prefetcher.clear().await;
-      self.dir_cache.clear_local().await;
-      self.small_files.clear().await;
-      self.meta_cache.clear();
-      lock(&self.readlink_cache).clear();
-      *lock(&self.statfs_cache) = None;
-      if let Some(notifier) = self.notifier.get().cloned() {
-        let _ = tokio::task::spawn_blocking(move || {
-          let _ = notifier.inc_epoch();
-          for ino in known_inodes {
-            let _ = notifier.inval_inode(INodeNo(ino), 0, 0);
-          }
-        })
-        .await;
-      }
-      return;
-    }
-    // When the executor pushes live `FsEventBatch` invalidations
-    // (`watch_supported`), we do NOT need to speculatively clear caches on
-    // every routed command exit — only real host writes invalidate affected
-    // entries. Otherwise fall back to mount-scoped `ExecEpochCursor`.
-    if self.config.writable && !self.config.watch_supported && self.exec_epoch.poll_should_invalidate() {
-      self.neg_cache.clear();
-      self.prefetcher.clear().await;
-      self.small_files.clear().await;
-      self.meta_cache.clear();
-    }
-  }
-
   fn to_file_attr(&self, attr: &FsAttr) -> FileAttr {
-    let kind = match FsFileType::try_from(attr.kind).unwrap_or(FsFileType::Regular) {
-      FsFileType::Directory => FileType::Directory,
-      FsFileType::Symlink => FileType::Symlink,
-      FsFileType::Regular | FsFileType::Unspecified => FileType::RegularFile,
-    };
-    let atime = system_time_from_unix(attr.atime_sec, attr.atime_nsec);
-    let mtime = system_time_from_unix(attr.mtime_sec, attr.mtime_nsec);
-    let ctime = system_time_from_unix(attr.ctime_sec, attr.ctime_nsec);
-    FileAttr {
-      ino: INodeNo(attr.ino),
-      size: attr.size,
-      blocks: attr.blocks,
-      atime,
-      mtime,
-      ctime,
-      crtime: ctime,
-      kind,
-      perm: (attr.perm & 0o7777) as u16,
-      nlink: attr.nlink,
-      uid: self.config.uid,
-      gid: self.config.gid,
-      rdev: 0,
-      blksize: if attr.blksize != 0 {
-        attr.blksize
-      } else {
-        4096
-      },
-      flags: 0,
-    }
+    attr::to_file_attr(attr, self.config.uid, self.config.gid)
   }
 
   fn local_to_file_attr(&self, attr: &LocalAttr) -> FileAttr {
-    let kind = match attr.kind {
-      LocalKind::Regular => FileType::RegularFile,
-      LocalKind::Directory => FileType::Directory,
-      LocalKind::Symlink => FileType::Symlink,
-      LocalKind::Socket => FileType::Socket,
-      LocalKind::NamedPipe => FileType::NamedPipe,
-    };
-    let atime = system_time_from_unix(attr.atime_sec, attr.atime_nsec);
-    let mtime = system_time_from_unix(attr.mtime_sec, attr.mtime_nsec);
-    let ctime = system_time_from_unix(attr.ctime_sec, attr.ctime_nsec);
-    FileAttr {
-      ino: INodeNo(attr.ino),
-      size: attr.size,
-      blocks: attr.blocks,
-      atime,
-      mtime,
-      ctime,
-      crtime: ctime,
-      kind,
-      perm: attr.perm,
-      nlink: attr.nlink,
-      uid: attr.uid,
-      gid: attr.gid,
-      rdev: 0,
-      blksize: attr.blksize,
-      flags: 0,
-    }
+    attr::local_to_file_attr(attr)
   }
 
   async fn invalidate_dir(&self, parent: u64) {
