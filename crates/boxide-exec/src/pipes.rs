@@ -10,7 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::proc::{Ends, Proc, lost};
+use crate::exit::lost;
+use crate::proc::{Ends, Proc};
 use crate::{Error, Input, Output, Spec, platform};
 
 /// Bytes read from stdout or stderr at once.
@@ -122,7 +123,7 @@ async fn pump(mut reader: impl AsyncRead + Unpin, proc: Arc<Proc>, wrap: fn(Byte
       Ok(0) => break,
       Ok(n) => proc.emit(wrap(Bytes::copy_from_slice(&buf[..n]))).await,
       Err(e) => {
-        tracing::debug!("process {}: read: {e}", proc.id);
+        tracing::debug!("process {}: read: {e}", proc.id());
         break;
       }
     }

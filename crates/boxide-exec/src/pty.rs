@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::proc::{Ends, Proc, lost};
+use crate::exit::lost;
+use crate::proc::{Ends, Proc};
 use crate::{Error, FALLBACK_TERM, Input, Output, Spec, TermFallback, platform};
 
 /// Bytes read from the terminal at once.

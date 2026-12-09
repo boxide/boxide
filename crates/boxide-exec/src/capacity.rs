@@ -25,6 +25,28 @@ pub struct Capacity {
   pub on_full: OnFull,
 }
 
+impl Capacity {
+  /// Creates a capacity policy that rejects admissions with [`Error::Full`]
+  /// once `max_procs` processes are active for `key`.
+  pub fn reject(key: impl Into<String>, max_procs: u32) -> Self {
+    Self {
+      key: key.into(),
+      max_procs,
+      on_full: OnFull::Reject,
+    }
+  }
+
+  /// Creates a capacity policy that waits until a slot opens once `max_procs`
+  /// processes are active for `key`.
+  pub fn wait(key: impl Into<String>, max_procs: u32) -> Self {
+    Self {
+      key: key.into(),
+      max_procs,
+      on_full: OnFull::Wait,
+    }
+  }
+}
+
 #[derive(Default)]
 pub(crate) struct Limits(Mutex<HashMap<String, Entry>>);
 
@@ -35,7 +57,7 @@ struct Entry {
 }
 
 impl Limits {
-  pub async fn reserve(&self, policy: Capacity) -> Result<OwnedSemaphorePermit, Error> {
+  pub(crate) async fn reserve(&self, policy: Capacity) -> Result<OwnedSemaphorePermit, Error> {
     if policy.key.is_empty() || policy.max_procs as usize > Semaphore::MAX_PERMITS {
       return Err(Error::InvalidCapacity);
     }

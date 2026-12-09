@@ -55,6 +55,28 @@ impl From<rbep::ExecExited> for Exit {
   }
 }
 
+/// The exit to report for a process that exited with `exit` after the host
+/// sent it `signalled`. Where signals terminate the process instead of being
+/// delivered (`terminate`, Windows), the termination is reported as the
+/// signal that asked for it, as on Unix, not as the program's own exit code.
+pub(crate) fn ended(exit: Exit, signalled: Option<&str>, terminate: bool) -> Exit {
+  match signalled {
+    Some(signal) if terminate && exit.code == Some(1) && exit.signal.is_empty() => Exit {
+      code: None,
+      signal: signal.to_string(),
+    },
+    _ => exit,
+  }
+}
+
+/// The exit reported when the process's exit could not be observed.
+pub(crate) fn lost() -> Exit {
+  Exit {
+    code: None,
+    signal: "SIGKILL".into(),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

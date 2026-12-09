@@ -9,16 +9,16 @@ use nix::unistd::Pid;
 use crate::{Exit, signals};
 
 /// Signals a process group (Unix) or job object (Windows).
-pub struct Signaler {
+pub(crate) struct Signaler {
   pid: i64,
 }
 
 impl Signaler {
-  pub fn pid(pid: i64) -> Self {
+  pub(crate) fn pid(pid: i64) -> Self {
     Self { pid }
   }
 
-  pub fn signal(&self, name: &str) {
+  pub(crate) fn signal(&self, name: &str) {
     signal_group(self.pid, name);
   }
 }
@@ -45,7 +45,7 @@ const RESET_SIGNALS: [Signal; 10] = [
 
 /// Gives a piped child default signal dispositions and an empty signal mask,
 /// whatever the executor inherited.
-pub fn default_signals(command: &mut tokio::process::Command) {
+pub(crate) fn default_signals(command: &mut tokio::process::Command) {
   // SAFETY: the closure runs in the forked child before `exec` and calls
   // only `signal`, `sigemptyset` and `sigprocmask`, which are
   // async-signal-safe. It allocates nothing and takes no lock.
@@ -60,7 +60,7 @@ pub fn default_signals(command: &mut tokio::process::Command) {
   }
 }
 
-pub fn exit_from_std(status: std::process::ExitStatus) -> Exit {
+pub(crate) fn exit_from_std(status: std::process::ExitStatus) -> Exit {
   use std::os::unix::process::ExitStatusExt;
   match status.signal() {
     Some(sig) => Exit {
@@ -76,7 +76,7 @@ pub fn exit_from_std(status: std::process::ExitStatus) -> Exit {
 
 /// Waits for a terminal's child by reaping it directly; portable-pty's own
 /// wait reports a signal death only as a description.
-pub fn wait_terminal(_child: &mut Box<dyn portable_pty::Child + Send + Sync>, pid: i64) -> Exit {
+pub(crate) fn wait_terminal(_child: &mut Box<dyn portable_pty::Child + Send + Sync>, pid: i64) -> Exit {
   loop {
     match waitpid(Pid::from_raw(pid as i32), None) {
       Ok(WaitStatus::Exited(_, code)) => {
@@ -94,7 +94,7 @@ pub fn wait_terminal(_child: &mut Box<dyn portable_pty::Child + Send + Sync>, pi
       Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
       Err(e) => {
         tracing::warn!("process {pid}: waitpid: {e}");
-        return crate::proc::lost();
+        return crate::exit::lost();
       }
     }
   }
@@ -102,7 +102,7 @@ pub fn wait_terminal(_child: &mut Box<dyn portable_pty::Child + Send + Sync>, pi
 
 /// Sends the signal `name` to the process group `pid` leads, or to the
 /// process alone when it has left its group. An unknown name is ignored.
-pub fn signal_group(pid: i64, name: &str) {
+fn signal_group(pid: i64, name: &str) {
   let Ok(sig) = name.parse::<Signal>() else {
     tracing::debug!("process {pid}: unknown signal {name}");
     return;
@@ -123,7 +123,7 @@ pub fn signal_group(pid: i64, name: &str) {
 /// character (VEOF, usually `0x04`) when it reads by lines (ICANON), and
 /// nothing in raw mode, where that byte would be a keystroke. A terminal
 /// whose settings cannot be read gets `0x04`.
-pub fn end_of_input(master: &dyn portable_pty::MasterPty) -> Vec<u8> {
+pub(crate) fn end_of_input(master: &dyn portable_pty::MasterPty) -> Vec<u8> {
   use std::os::fd::BorrowedFd;
 
   use nix::sys::termios::{LocalFlags, SpecialCharacterIndices, tcgetattr};
@@ -144,19 +144,20 @@ pub fn end_of_input(master: &dyn portable_pty::MasterPty) -> Vec<u8> {
 }
 
 /// Whether this machine has a valid compiled terminfo entry for `name`.
-pub fn has_terminfo(name: &str) -> bool {
+pub(crate) fn has_terminfo(name: &str) -> bool {
   !name.is_empty() && !name.contains('/') && terminfo::Database::from_name(name).is_ok()
 }
 
 /// Waits for output on a terminal, so its reader can stop without the
 /// terminal's end: a descendant in its own session may keep it open after
 /// the child exits.
-pub struct Readable(std::os::fd::OwnedFd);
+#[must_use]
+pub(crate) struct Readable(std::os::fd::OwnedFd);
 
 impl Readable {
   /// Watches the terminal behind `master` through a duplicate of its file
   /// descriptor, which stays valid after the master is dropped.
-  pub fn new(master: &dyn portable_pty::MasterPty) -> std::io::Result<Self> {
+  pub(crate) fn new(master: &dyn portable_pty::MasterPty) -> std::io::Result<Self> {
     use std::os::fd::BorrowedFd;
     let fd = master.as_raw_fd().ok_or_else(|| std::io::Error::other("the terminal has no file descriptor"))?;
     // SAFETY: the master is open for the length of this call.
@@ -166,7 +167,7 @@ impl Readable {
 
   /// Returns once the terminal has output or has ended (a read then says
   /// which), or `false` once `stop` is set.
-  pub fn wait(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+  pub(crate) fn wait(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
     use std::os::fd::AsFd;
 
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
