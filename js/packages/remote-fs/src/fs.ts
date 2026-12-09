@@ -620,6 +620,9 @@ class FsStream implements StreamHandler {
       case 'createAndWrite': {
         throw new FsFailure(Errno.ENOSYS, 'fs.compound is not supported');
       }
+      case 'watchControl': {
+        throw new FsFailure(Errno.ENOSYS, 'fs.watch is not supported');
+      }
       default: {
         throw new FsFailure(Errno.ENOSYS, `unknown request ${body.case ?? 'empty'}`);
       }
