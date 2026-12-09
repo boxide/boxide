@@ -1,0 +1,80 @@
+name: Benchmark
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'js/packages/**'
+      - 'proto/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/compare-bench.mjs'
+      - '.github/workflows/bench.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          path: head
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: head -> target
+
+      - name: Run benchmark on PR head
+        working-directory: head
+        run: |
+          cargo run --release -p boxide-rbep --example bench -- --json > ../head-bench.json
+          cat ../head-bench.json
+
+      - name: Checkout base branch (for same-runner comparison)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Run benchmark on base (if bench example exists)
+        if: github.event_name == 'pull_request'
+        working-directory: base
+        run: |
+          if [ -f crates/boxide-rbep/examples/bench.rs ]; then
+            cargo run --release -p boxide-rbep --example bench -- --json > ../base-bench.json
+            cat ../base-bench.json
+          else
+            echo "No bench.rs on base branch; skipping base run."
+          fi
+
+      - name: Generate comparison report
+        run: |
+          node head/scripts/compare-bench.mjs head-bench.json base-bench.json > bench-report.md
+          cat bench-report.md
+          cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post sticky PR comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: boxide-bench
+          path: bench-report.md
