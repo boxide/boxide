@@ -8,9 +8,32 @@ export interface NativeFsCapabilities {
   rbepCapabilities: string[];
   renameReplaceOpen: boolean;
   symlink: boolean;
+  watch: boolean;
+}
+
+export interface NativeHostFsOptions {
+  allowedRoots: string[];
+  maxFrameBytes?: number;
+  readOnly?: boolean;
+  requestedRoot?: string | null;
+}
+
+export interface NativeHostFs {
+  readonly capabilities: NativeFsCapabilities;
+  handleRequest: (requestBytes: Buffer | Uint8Array) => Promise<Buffer>;
+  handleRequestSync: (requestBytes: Buffer | Uint8Array) => Buffer;
+  readonly isCaseSensitive: boolean;
+  readonly isReadOnly: boolean;
+  mountedReply: () => Buffer;
+  readonly root: string;
+}
+
+export interface NativeHostFsConstructor {
+  open: (options: NativeHostFsOptions) => NativeHostFs;
 }
 
 export interface NativeBoxideAddon {
+  NativeHostFs: NativeHostFsConstructor;
   fsCapabilities: (dir?: string | null) => NativeFsCapabilities;
   isPathCaseSensitive: (dir: string) => boolean;
   resolveRoot: (allowedRoots: string[], requested: string) => string;

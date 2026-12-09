@@ -3,8 +3,11 @@ export {
   type ClientSessionOptions,
   type ExecStreamHandle,
   type ExecStreamHandlers,
+  type FsStreamHandle,
+  type FsStreamHandlers,
 } from './client';
 export * from './generated/rbep/v1/exec_pb';
+export * from './generated/rbep/v1/fs_event_pb';
 export * from './generated/rbep/v1/fs_pb';
 export * from './generated/rbep/v1/session_pb';
 export {

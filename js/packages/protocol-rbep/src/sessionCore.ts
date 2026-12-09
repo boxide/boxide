@@ -1,7 +1,25 @@
 import { create, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 
-import { FsRequestSchema, FsResponseSchema } from './generated/rbep/v1/fs_pb';
-import { type Frame, FrameSchema, StatusCode } from './generated/rbep/v1/session_pb';
+import {
+  type ExecInputSchema,
+  type ExecOutput,
+  type ExecStart,
+  ExecStartSchema,
+} from './generated/rbep/v1/exec_pb';
+import {
+  type FsMount,
+  type FsMounted,
+  FsMountSchema,
+  FsRequestSchema,
+  type FsResponse,
+  FsResponseSchema,
+} from './generated/rbep/v1/fs_pb';
+import {
+  type Frame,
+  FrameSchema,
+  StatusCode,
+  type StreamOpen,
+} from './generated/rbep/v1/session_pb';
 import { encodeFrameBatches, FrameDecoder, frameLimit, WireError } from './wire';
 
 export const PROTOCOL_MAJOR = 1;
@@ -43,10 +61,77 @@ export const initialSessionCredit = (frameBytes: number) => 2 * frameBytes;
 
 export class SessionClosed extends Error {}
 
+/** Thrown by a stream open handler to refuse a stream with a status. */
+export class Refusal extends Error {
+  constructor(
+    readonly code: StatusCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** What a stream handler sees of its stream. */
+export interface StreamContext {
+  /** Ends the stream with a status; later sends are dropped. */
+  close: (code: StatusCode, message?: string) => void;
+  /** The capabilities granted for the session. */
+  readonly granted: ReadonlySet<string>;
+  readonly id: number;
+  /** This peer's frame limit: no frame the remote peer sends may exceed it. */
+  readonly ownFrameLimit: number;
+  /** The remote peer's frame limit: no frame this peer sends may exceed it. */
+  readonly peerFrameLimit: number;
+  /** Sends a frame body on this stream, waiting for credit when it carries data. */
+  send: (body: FrameBody) => Promise<void>;
+}
+
+export interface StreamHandler {
+  /** The remote peer closed the stream, or the session ended. */
+  closed: (reason: { code: StatusCode; message: string }) => void;
+  /** A frame from the remote peer on this stream, after `StreamOpen`. */
+  frame: (frame: Frame) => void;
+}
+
+export interface ExecStreamHandlers {
+  onClose?: (reason: { code: StatusCode; message: string }) => void;
+  onOutput: (output: ExecOutput) => void | Promise<void>;
+}
+
+export interface ExecStreamHandle {
+  close: (code?: StatusCode, message?: string) => void;
+  readonly id: number;
+  resize: (rows: number, cols: number) => Promise<void>;
+  sendStdin: (data: Uint8Array) => Promise<void>;
+  sendStdinEof: () => Promise<void>;
+  signal: (name: string) => Promise<void>;
+}
+
+export interface FsStreamHandlers {
+  onClose?: (reason: { code: StatusCode; message: string }) => void;
+  onResponse?: (response: FsResponse) => void | Promise<void>;
+}
+
+export interface FsStreamHandle {
+  close: (code?: StatusCode, message?: string) => void;
+  readonly id: number;
+  /** Resolves with the initial `FsMounted` reply (id `0n`), or rejects if the mount is refused/closed. */
+  readonly mounted: Promise<FsMounted>;
+  /** Sends an `FsRequest` with an auto-assigned id and resolves with its matching `FsResponse` body. */
+  request: (body: MessageInitShape<typeof FsRequestSchema>['body']) => Promise<FsResponse['body']>;
+  /** Sends a raw `FsRequest` frame on this stream. */
+  sendRequest: (request: MessageInitShape<typeof FsRequestSchema>) => Promise<void>;
+}
+
 export interface BaseStream {
   closedBySelf: boolean;
+  handler?: StreamHandler;
+  onClose?: (reason: { code: StatusCode; message: string }) => void;
+  onFrame?: (frame: Frame, bytes: number) => void;
   recvRemaining: number;
+  recvTail?: Promise<void>;
   sendAvailable: number;
+  sendChain?: Promise<void>;
 }
 
 export interface SessionCoreOptions {
@@ -299,9 +384,9 @@ export abstract class SessionCore<TStream extends BaseStream> {
     }
   }
 
-  protected flush() {
+  protected flush(force = false) {
     this.flushScheduled = false;
-    if (this.ended) return;
+    if (this.ended && !force) return;
     for (const [streamId, bytes] of this.pendingCredit) {
       if (bytes <= 0) continue;
       if (streamId === 0) {
@@ -329,17 +414,400 @@ export abstract class SessionCore<TStream extends BaseStream> {
     }
   }
 
+  protected dispatchStreamFrame(frame: Frame, onOpen: (id: number, open: StreamOpen) => void) {
+    if (frame.body.case === 'open') {
+      onOpen(frame.stream, frame.body.value);
+      return;
+    }
+    const stream = this.streams.get(frame.stream);
+    if (!stream) {
+      // A frame for a stream that already ended crossed its close; drop it.
+      return;
+    }
+    switch (frame.body.case) {
+      case 'credit': {
+        stream.sendAvailable += Number(frame.body.value.bytes);
+        this.drainSendWaiters();
+        return;
+      }
+      case 'close': {
+        this.streams.delete(frame.stream);
+        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
+        const reason = { code: frame.body.value.code, message: frame.body.value.message };
+        if (stream.handler) {
+          stream.handler.closed(reason);
+        } else if (stream.recvTail) {
+          void stream.recvTail.then(() => stream.onClose?.(reason));
+        } else {
+          stream.onClose?.(reason);
+        }
+        return;
+      }
+      default: {
+        if (stream.handler) {
+          if (this.consumed(frame, stream) === undefined) return;
+          stream.handler.frame(frame);
+        } else if (stream.onFrame) {
+          const bytes = this.consumed(frame, stream, false);
+          if (bytes === undefined) return;
+          stream.onFrame(frame, bytes);
+        }
+      }
+    }
+  }
+
+  protected handleIncomingOpen(
+    id: number,
+    open: StreamOpen,
+    expectedParity: 0 | 1,
+    peerRole: 'client' | 'server',
+    granted: ReadonlySet<string>,
+    openHandler?: (open: StreamOpen, context: StreamContext) => StreamHandler,
+  ) {
+    if (id === 0 || id % 2 !== expectedParity || this.streams.has(id)) {
+      this.finish(StatusCode.INVALID, `stream ${id} cannot be opened by the ${peerRole}`);
+      return;
+    }
+    const stream = {
+      closedBySelf: false,
+      recvRemaining: initialStreamCredit(this.ownFrameLimit),
+      sendAvailable: initialStreamCredit(this.peerFrameLimit),
+    } as TStream;
+    this.streams.set(id, stream);
+    const context: StreamContext = {
+      close: (code, message = '') => {
+        if (stream.closedBySelf || !this.streams.has(id)) return;
+        stream.closedBySelf = true;
+        this.streams.delete(id);
+        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
+        this.enqueue(
+          create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
+        );
+      },
+      granted,
+      id,
+      ownFrameLimit: this.ownFrameLimit,
+      peerFrameLimit: this.peerFrameLimit,
+      send: (body) => this.sendOnStream(id, stream, body),
+    };
+    if (!openHandler) {
+      context.close(StatusCode.UNSUPPORTED, 'reverse streams are not supported');
+      return;
+    }
+    try {
+      stream.handler = openHandler(open, context);
+    } catch (error) {
+      const refusal =
+        error instanceof Refusal ? error : new Refusal(StatusCode.INTERNAL, String(error));
+      context.close(refusal.code, refusal.message);
+    }
+  }
+
+  protected openExecStream(
+    id: number,
+    start: MessageInitShape<typeof ExecStartSchema>,
+    handlers: ExecStreamHandlers,
+  ): ExecStreamHandle {
+    const stream = {
+      closedBySelf: false,
+      onClose: handlers.onClose,
+      onFrame: (frame: Frame, bytes: number) => {
+        if (frame.body.case !== 'execOutput') {
+          if (bytes > 0) this.releaseCredit(id, bytes);
+          return;
+        }
+        const output = frame.body.value;
+        const invoke = (): void | Promise<void> => {
+          let result: void | Promise<void>;
+          try {
+            result = handlers.onOutput(output);
+          } catch (error) {
+            if (bytes > 0) this.releaseCredit(id, bytes);
+            this.finish(
+              StatusCode.INTERNAL,
+              error instanceof Error ? error.message : String(error),
+            );
+            return;
+          }
+          if (result && typeof (result as PromiseLike<void>).then === 'function') {
+            return Promise.resolve(result).then(
+              () => {
+                if (bytes > 0) this.releaseCredit(id, bytes);
+              },
+              (error) => {
+                if (bytes > 0) this.releaseCredit(id, bytes);
+                this.finish(
+                  StatusCode.INTERNAL,
+                  error instanceof Error ? error.message : String(error),
+                );
+              },
+            );
+          }
+          if (bytes > 0) this.releaseCredit(id, bytes);
+          return undefined;
+        };
+
+        if (!stream.recvTail) {
+          const pending = invoke();
+          if (pending) {
+            const tracked = pending.finally(() => {
+              if (stream.recvTail === tracked) stream.recvTail = undefined;
+            });
+            stream.recvTail = tracked;
+          }
+        } else {
+          const tracked = stream.recvTail
+            .then(() => invoke())
+            .finally(() => {
+              if (stream.recvTail === tracked) stream.recvTail = undefined;
+            });
+          stream.recvTail = tracked;
+        }
+      },
+      recvRemaining: initialStreamCredit(this.ownFrameLimit),
+      sendAvailable: initialStreamCredit(this.peerFrameLimit),
+      sendChain: Promise.resolve(),
+    } as TStream;
+    this.streams.set(id, stream);
+    this.enqueue(
+      create(FrameSchema, {
+        body: {
+          case: 'open',
+          value: { kind: { case: 'exec', value: create(ExecStartSchema, start) as ExecStart } },
+        },
+        stream: id,
+      }),
+    );
+
+    const sendExec = (body: MessageInitShape<typeof ExecInputSchema>['body']) =>
+      this.sendOnStream(id, stream, { case: 'execInput', value: { body } });
+
+    const enqueueStdin = (task: () => Promise<void>): Promise<void> => {
+      const next = (stream.sendChain ?? Promise.resolve()).then(task, task);
+      stream.sendChain = next.catch(() => {});
+      return next;
+    };
+
+    return {
+      close: (code = StatusCode.OK, message = '') => {
+        if (stream.closedBySelf || !this.streams.has(id)) return;
+        stream.closedBySelf = true;
+        this.streams.delete(id);
+        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
+        this.enqueue(
+          create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
+        );
+      },
+      id,
+      resize: (rows, cols) => sendExec({ case: 'resize', value: { cols, rows } }),
+      sendStdin: (data) =>
+        enqueueStdin(async () => {
+          const maxChunk = Math.max(1024, this.peerFrameLimit - 1024);
+          if (data.length <= maxChunk) {
+            await sendExec({ case: 'stdin', value: data });
+            return;
+          }
+          for (let offset = 0; offset < data.length; offset += maxChunk) {
+            await sendExec({
+              case: 'stdin',
+              value: data.subarray(offset, Math.min(offset + maxChunk, data.length)),
+            });
+          }
+        }),
+      sendStdinEof: () => enqueueStdin(() => sendExec({ case: 'stdinEof', value: true })),
+      signal: (name) => sendExec({ case: 'signal', value: name }),
+    };
+  }
+
+  protected openFsStream(
+    id: number,
+    mount: MessageInitShape<typeof FsMountSchema>,
+    handlers: FsStreamHandlers = {},
+  ): FsStreamHandle {
+    let mountedSettled = false;
+    let resolveMounted!: (info: FsMounted) => void;
+    let rejectMounted!: (error: Error) => void;
+    const mounted = new Promise<FsMounted>((resolve, reject) => {
+      resolveMounted = resolve;
+      rejectMounted = reject;
+    });
+    mounted.catch(() => {});
+
+    let nextRequestId = 1n;
+    const pendingRequests = new Map<
+      bigint,
+      { reject: (error: Error) => void; resolve: (body: FsResponse['body']) => void }
+    >();
+
+    const failPending = (reason: { code: StatusCode; message: string }) => {
+      const err =
+        reason.code !== StatusCode.OK && reason.code !== StatusCode.UNAVAILABLE
+          ? new Refusal(reason.code, reason.message || `stream closed (${reason.code})`)
+          : new SessionClosed(reason.message || 'stream closed');
+      if (!mountedSettled) {
+        mountedSettled = true;
+        rejectMounted(err);
+      }
+      for (const entry of pendingRequests.values()) {
+        entry.reject(err);
+      }
+      pendingRequests.clear();
+    };
+
+    const stream = {
+      closedBySelf: false,
+      onClose: (reason: { code: StatusCode; message: string }) => {
+        failPending(reason);
+        handlers.onClose?.(reason);
+      },
+      onFrame: (frame: Frame, bytes: number) => {
+        if (frame.body.case !== 'fsResponse') {
+          if (bytes > 0) this.releaseCredit(id, bytes);
+          return;
+        }
+        const response = frame.body.value;
+        if (response.id === 0n && response.body.case === 'mounted') {
+          if (!mountedSettled) {
+            mountedSettled = true;
+            resolveMounted(response.body.value);
+          }
+        } else {
+          const entry = pendingRequests.get(response.id);
+          if (entry) {
+            pendingRequests.delete(response.id);
+            entry.resolve(response.body);
+          }
+        }
+
+        if (!handlers.onResponse) {
+          if (bytes > 0) this.releaseCredit(id, bytes);
+          return;
+        }
+
+        const onResponse = handlers.onResponse;
+        const invoke = (): void | Promise<void> => {
+          let result: void | Promise<void>;
+          try {
+            result = onResponse(response);
+          } catch (error) {
+            if (bytes > 0) this.releaseCredit(id, bytes);
+            this.finish(
+              StatusCode.INTERNAL,
+              error instanceof Error ? error.message : String(error),
+            );
+            return;
+          }
+          if (result && typeof (result as PromiseLike<void>).then === 'function') {
+            return Promise.resolve(result).then(
+              () => {
+                if (bytes > 0) this.releaseCredit(id, bytes);
+              },
+              (error) => {
+                if (bytes > 0) this.releaseCredit(id, bytes);
+                this.finish(
+                  StatusCode.INTERNAL,
+                  error instanceof Error ? error.message : String(error),
+                );
+              },
+            );
+          }
+          if (bytes > 0) this.releaseCredit(id, bytes);
+          return undefined;
+        };
+
+        if (!stream.recvTail) {
+          const pending = invoke();
+          if (pending) {
+            const tracked = pending.finally(() => {
+              if (stream.recvTail === tracked) stream.recvTail = undefined;
+            });
+            stream.recvTail = tracked;
+          }
+        } else {
+          const tracked = stream.recvTail
+            .then(() => invoke())
+            .finally(() => {
+              if (stream.recvTail === tracked) stream.recvTail = undefined;
+            });
+          stream.recvTail = tracked;
+        }
+      },
+      recvRemaining: initialStreamCredit(this.ownFrameLimit),
+      sendAvailable: initialStreamCredit(this.peerFrameLimit),
+    } as TStream;
+
+    this.streams.set(id, stream);
+    this.enqueue(
+      create(FrameSchema, {
+        body: {
+          case: 'open',
+          value: { kind: { case: 'fs', value: create(FsMountSchema, mount) as FsMount } },
+        },
+        stream: id,
+      }),
+    );
+
+    const sendRequest = (request: MessageInitShape<typeof FsRequestSchema>) =>
+      this.sendOnStream(id, stream, {
+        case: 'fsRequest',
+        value: create(FsRequestSchema, request),
+      });
+
+    return {
+      close: (code = StatusCode.OK, message = '') => {
+        if (stream.closedBySelf || !this.streams.has(id)) return;
+        stream.closedBySelf = true;
+        this.streams.delete(id);
+        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
+        failPending({ code, message: message || 'stream closed' });
+        this.enqueue(
+          create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
+        );
+      },
+      id,
+      mounted,
+      request: (body) => {
+        if (this.ended || stream.closedBySelf || !this.streams.has(id)) {
+          return Promise.reject(new SessionClosed('stream closed'));
+        }
+        const reqId = nextRequestId;
+        nextRequestId += 1n;
+        return new Promise<FsResponse['body']>((resolve, reject) => {
+          pendingRequests.set(reqId, { reject, resolve });
+          void sendRequest({ body, id: reqId }).catch((error: unknown) => {
+            if (pendingRequests.delete(reqId)) {
+              reject(error instanceof Error ? error : new Error(String(error)));
+            }
+          });
+        });
+      },
+      sendRequest,
+    };
+  }
+
+  protected notifyStreamsClosed(reason: { code: StatusCode; message: string }) {
+    for (const stream of this.streams.values()) {
+      if (stream.handler) {
+        stream.handler.closed(reason);
+      } else if (stream.recvTail) {
+        void stream.recvTail.then(() => stream.onClose?.(reason));
+      } else {
+        stream.onClose?.(reason);
+      }
+    }
+  }
+
   /** Ends the session, telling the peer why unless the transport is gone. */
   finish(code: StatusCode, message: string, tell = true) {
     if (this.ended) return;
+    this.ended = true;
     if (tell) {
       this.outbox.push(
         create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: 0 }),
       );
       this.flushScheduled = false;
-      this.flush();
+      this.flush(true);
     }
-    this.ended = true;
     clearInterval(this.pinger);
     const reason = { code, message };
     this.onFinish(reason);

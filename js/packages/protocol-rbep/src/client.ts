@@ -1,12 +1,14 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
+import type { ExecStartSchema } from './generated/rbep/v1/exec_pb';
+import type { FsMountSchema } from './generated/rbep/v1/fs_pb';
 import {
-  type ExecInputSchema,
-  type ExecOutput,
-  type ExecStart,
-  ExecStartSchema,
-} from './generated/rbep/v1/exec_pb';
-import { type Frame, FrameSchema, StatusCode, type Welcome } from './generated/rbep/v1/session_pb';
+  type Frame,
+  FrameSchema,
+  StatusCode,
+  type StreamOpen,
+  type Welcome,
+} from './generated/rbep/v1/session_pb';
 import {
   createExecProcess,
   createPtySession,
@@ -17,50 +19,50 @@ import {
 } from './process';
 import {
   type BaseStream,
+  type ExecStreamHandle,
+  type ExecStreamHandlers,
+  type FsStreamHandle,
+  type FsStreamHandlers,
   initialSessionCredit,
-  initialStreamCredit,
   PROTOCOL_MAJOR,
   PROTOCOL_MINOR,
   SessionClosed,
   SessionCore,
   type SessionCoreOptions,
+  type StreamContext,
+  type StreamHandler,
 } from './sessionCore';
 import { frameLimit } from './wire';
+
+export type {
+  ExecStreamHandle,
+  ExecStreamHandlers,
+  FsStreamHandle,
+  FsStreamHandlers,
+} from './sessionCore';
 
 export interface ClientSessionOptions extends SessionCoreOptions {
   /** Capabilities to request in `Hello`. */
   capabilities: string[];
   implementation: { name: string; version: string };
+  /**
+   * Optional handler for reverse streams opened by the server (even stream IDs,
+   * RBEP v1 §4). Throwing a `Refusal` closes that stream with its status code.
+   */
+  onStreamOpen?: (open: StreamOpen, context: StreamContext) => StreamHandler;
   /** Session token presented in `Hello`. */
   token: Uint8Array;
-}
-
-export interface ExecStreamHandlers {
-  onClose?: (reason: { code: StatusCode; message: string }) => void;
-  onOutput: (output: ExecOutput) => void | Promise<void>;
-}
-
-export interface ExecStreamHandle {
-  close: (code?: StatusCode, message?: string) => void;
-  readonly id: number;
-  resize: (rows: number, cols: number) => Promise<void>;
-  sendStdin: (data: Uint8Array) => Promise<void>;
-  sendStdinEof: () => Promise<void>;
-  signal: (name: string) => Promise<void>;
-}
-
-interface ClientStream extends BaseStream {
-  onClose?: (reason: { code: StatusCode; message: string }) => void;
-  onFrame: (frame: Frame, bytes: number) => void;
-  recvTail?: Promise<void>;
-  sendChain: Promise<void>;
 }
 
 /**
  * The client side of one RBEP v1 session over a byte transport (stdio via
  * `data`, or WebSocket binary messages via `message`).
+ *
+ * Initiates odd stream IDs (`1, 3, 5, ...`) and optionally accepts reverse
+ * even stream IDs (`2, 4, 6, ...`) from the server via `onStreamOpen`.
  */
-export class ClientSession extends SessionCore<ClientStream> {
+export class ClientSession extends SessionCore<BaseStream> {
+  private granted = new Set<string>();
   private nextStreamId = 1;
   private welcomeValue?: Welcome;
   private welcomePromise?: Promise<Welcome>;
@@ -103,7 +105,7 @@ export class ClientSession extends SessionCore<ClientStream> {
     return this.welcomePromise;
   }
 
-  /** Opens an exec stream and returns a handle for sending stdin/resize/signals. */
+  /** Opens an exec stream (odd stream ID) and returns a handle for sending stdin/resize/signals. */
   openExec(
     start: MessageInitShape<typeof ExecStartSchema>,
     handlers: ExecStreamHandlers,
@@ -112,115 +114,19 @@ export class ClientSession extends SessionCore<ClientStream> {
     if (!this.welcomeValue) throw new Error('cannot open stream before Welcome');
     const id = this.nextStreamId;
     this.nextStreamId += 2;
-    const stream: ClientStream = {
-      closedBySelf: false,
-      onClose: handlers.onClose,
-      onFrame: (frame, bytes) => {
-        if (frame.body.case !== 'execOutput') {
-          if (bytes > 0) this.releaseCredit(id, bytes);
-          return;
-        }
-        const output = frame.body.value;
-        const invoke = (): void | Promise<void> => {
-          let result: void | Promise<void>;
-          try {
-            result = handlers.onOutput(output);
-          } catch (error) {
-            if (bytes > 0) this.releaseCredit(id, bytes);
-            this.finish(
-              StatusCode.INTERNAL,
-              error instanceof Error ? error.message : String(error),
-            );
-            return;
-          }
-          if (result && typeof (result as PromiseLike<void>).then === 'function') {
-            return Promise.resolve(result).then(
-              () => {
-                if (bytes > 0) this.releaseCredit(id, bytes);
-              },
-              (error) => {
-                if (bytes > 0) this.releaseCredit(id, bytes);
-                this.finish(
-                  StatusCode.INTERNAL,
-                  error instanceof Error ? error.message : String(error),
-                );
-              },
-            );
-          }
-          if (bytes > 0) this.releaseCredit(id, bytes);
-          return undefined;
-        };
+    return this.openExecStream(id, start, handlers);
+  }
 
-        if (!stream.recvTail) {
-          const pending = invoke();
-          if (pending) {
-            const tracked = pending.finally(() => {
-              if (stream.recvTail === tracked) stream.recvTail = undefined;
-            });
-            stream.recvTail = tracked;
-          }
-        } else {
-          const tracked = stream.recvTail
-            .then(() => invoke())
-            .finally(() => {
-              if (stream.recvTail === tracked) stream.recvTail = undefined;
-            });
-          stream.recvTail = tracked;
-        }
-      },
-      recvRemaining: initialStreamCredit(this.ownFrameLimit),
-      sendAvailable: initialStreamCredit(this.peerFrameLimit),
-      sendChain: Promise.resolve(),
-    };
-    this.streams.set(id, stream);
-    this.enqueue(
-      create(FrameSchema, {
-        body: {
-          case: 'open',
-          value: { kind: { case: 'exec', value: create(ExecStartSchema, start) as ExecStart } },
-        },
-        stream: id,
-      }),
-    );
-
-    const sendExec = (body: MessageInitShape<typeof ExecInputSchema>['body']) =>
-      this.sendOnStream(id, stream, { case: 'execInput', value: { body } });
-
-    const enqueueStdin = (task: () => Promise<void>): Promise<void> => {
-      const next = stream.sendChain.then(task, task);
-      stream.sendChain = next.catch(() => {});
-      return next;
-    };
-
-    return {
-      close: (code = StatusCode.OK, message = '') => {
-        if (stream.closedBySelf || !this.streams.has(id)) return;
-        stream.closedBySelf = true;
-        this.streams.delete(id);
-        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
-        this.enqueue(
-          create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
-        );
-      },
-      id,
-      resize: (rows, cols) => sendExec({ case: 'resize', value: { cols, rows } }),
-      sendStdin: (data) =>
-        enqueueStdin(async () => {
-          const maxChunk = Math.max(1024, this.peerFrameLimit - 1024);
-          if (data.length <= maxChunk) {
-            await sendExec({ case: 'stdin', value: data });
-            return;
-          }
-          for (let offset = 0; offset < data.length; offset += maxChunk) {
-            await sendExec({
-              case: 'stdin',
-              value: data.subarray(offset, Math.min(offset + maxChunk, data.length)),
-            });
-          }
-        }),
-      sendStdinEof: () => enqueueStdin(() => sendExec({ case: 'stdinEof', value: true })),
-      signal: (name) => sendExec({ case: 'signal', value: name }),
-    };
+  /** Opens a file mount stream (odd stream ID) and returns a handle for `FsRequest`s. */
+  openFs(
+    mount: MessageInitShape<typeof FsMountSchema>,
+    handlers?: FsStreamHandlers,
+  ): FsStreamHandle {
+    if (this.ended) throw new SessionClosed('session ended');
+    if (!this.welcomeValue) throw new Error('cannot open stream before Welcome');
+    const id = this.nextStreamId;
+    this.nextStreamId += 2;
+    return this.openFsStream(id, mount, handlers);
   }
 
   /**
@@ -247,6 +153,7 @@ export class ClientSession extends SessionCore<ClientStream> {
     if (!this.welcomeValue) {
       if (frame.stream === 0 && frame.body.case === 'welcome') {
         this.welcomeValue = frame.body.value;
+        this.granted = new Set(this.welcomeValue.capabilities);
         this.peerFrameLimit = frameLimit(this.welcomeValue.maxFrameBytes);
         this.sessionSendAvailable = initialSessionCredit(this.peerFrameLimit);
         this.startPinger();
@@ -269,32 +176,9 @@ export class ClientSession extends SessionCore<ClientStream> {
       return;
     }
 
-    const stream = this.streams.get(frame.stream);
-    if (!stream) return;
-
-    switch (frame.body.case) {
-      case 'credit': {
-        stream.sendAvailable += Number(frame.body.value.bytes);
-        this.drainSendWaiters();
-        return;
-      }
-      case 'close': {
-        this.streams.delete(frame.stream);
-        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
-        const reason = { code: frame.body.value.code, message: frame.body.value.message };
-        if (stream.recvTail) {
-          void stream.recvTail.then(() => stream.onClose?.(reason));
-        } else {
-          stream.onClose?.(reason);
-        }
-        return;
-      }
-      default: {
-        const bytes = this.consumed(frame, stream, false);
-        if (bytes === undefined) return;
-        stream.onFrame(frame, bytes);
-      }
-    }
+    this.dispatchStreamFrame(frame, (id, open) => {
+      this.handleIncomingOpen(id, open, 0, 'server', this.granted, this.options.onStreamOpen);
+    });
   }
 
   protected onFinish(reason: { code: StatusCode; message: string }) {
@@ -304,12 +188,6 @@ export class ClientSession extends SessionCore<ClientStream> {
       this.welcomeResolve = undefined;
       this.welcomeReject = undefined;
     }
-    for (const stream of this.streams.values()) {
-      if (stream.recvTail) {
-        void stream.recvTail.then(() => stream.onClose?.(reason));
-      } else {
-        stream.onClose?.(reason);
-      }
-    }
+    this.notifyStreamsClosed(reason);
   }
 }

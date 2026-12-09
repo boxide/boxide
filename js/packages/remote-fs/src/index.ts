@@ -10,4 +10,7 @@ export {
   loadNativeAddon,
   type NativeBoxideAddon,
   type NativeFsCapabilities,
+  type NativeHostFs,
+  type NativeHostFsConstructor,
+  type NativeHostFsOptions,
 } from './native';

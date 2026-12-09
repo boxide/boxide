@@ -1,5 +1,7 @@
-import { create } from '@bufbuild/protobuf';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
+import type { ExecStartSchema } from './generated/rbep/v1/exec_pb';
+import type { FsMountSchema } from './generated/rbep/v1/fs_pb';
 import {
   type Frame,
   FrameSchema,
@@ -8,15 +10,27 @@ import {
   type StreamOpen,
 } from './generated/rbep/v1/session_pb';
 import {
+  createExecProcess,
+  createPtySession,
+  type ExecOptions,
+  type ExecProcess,
+  type PtyOptions,
+  type PtySession,
+} from './process';
+import {
   type BaseStream,
-  type FrameBody,
+  type ExecStreamHandle,
+  type ExecStreamHandlers,
+  type FsStreamHandle,
+  type FsStreamHandlers,
   initialSessionCredit,
-  initialStreamCredit,
   PROTOCOL_MAJOR,
   PROTOCOL_MINOR,
   SessionClosed,
   SessionCore,
   type SessionCoreOptions,
+  type StreamContext,
+  type StreamHandler,
 } from './sessionCore';
 import { frameLimit } from './wire';
 
@@ -29,30 +43,11 @@ export {
   PING_INTERVAL_MS,
   PROTOCOL_MAJOR,
   PROTOCOL_MINOR,
+  Refusal,
   SessionClosed,
+  type StreamContext,
+  type StreamHandler,
 } from './sessionCore';
-
-/** What a stream handler sees of its stream. */
-export interface StreamContext {
-  /** Ends the stream with a status; later sends are dropped. */
-  close: (code: StatusCode, message?: string) => void;
-  /** The capabilities granted for the session. */
-  readonly granted: ReadonlySet<string>;
-  readonly id: number;
-  /** This server's frame limit: no frame the client sends may exceed it. */
-  readonly ownFrameLimit: number;
-  /** The client's frame limit: no frame this server sends may exceed it. */
-  readonly peerFrameLimit: number;
-  /** Sends a frame body on this stream, waiting for credit when it carries data. */
-  send: (body: FrameBody) => Promise<void>;
-}
-
-export interface StreamHandler {
-  /** The client closed the stream, or the session ended. */
-  closed: (reason: { code: StatusCode; message: string }) => void;
-  /** A frame from the client on this stream, after `StreamOpen`. */
-  frame: (frame: Frame) => void;
-}
 
 export interface ServerOptions extends SessionCoreOptions {
   /** Capabilities this server has; it grants those the client asks for. */
@@ -65,20 +60,65 @@ export interface ServerOptions extends SessionCoreOptions {
   termGraceMs?: number;
 }
 
-interface OpenStream extends BaseStream {
-  handler?: StreamHandler;
-}
-
 /**
  * The server side of one RBEP session over a byte transport (stdio, or a
  * WebSocket whose messages the caller feeds whole through `message`).
+ *
+ * Accepts odd stream IDs (`1, 3, 5, ...`) opened by the client and can
+ * reverse-open even stream IDs (`2, 4, 6, ...`) back to the client via
+ * `openExec`, `openFs`, `exec`, and `pty`.
  */
-export class ServerSession extends SessionCore<OpenStream> {
+export class ServerSession extends SessionCore<BaseStream> {
   private granted = new Set<string>();
+  private nextStreamId = 2;
   private welcomed = false;
 
   constructor(private readonly options: ServerOptions) {
     super(options);
+  }
+
+  /** Capabilities negotiated during `Hello` / `Welcome`. */
+  get capabilities(): ReadonlySet<string> {
+    return this.granted;
+  }
+
+  /** Whether `Hello` has been accepted and `Welcome` sent. */
+  get isWelcomed(): boolean {
+    return this.welcomed;
+  }
+
+  /** Reverse-opens an exec stream on the client (even stream ID, RBEP v1 §4). */
+  openExec(
+    start: MessageInitShape<typeof ExecStartSchema>,
+    handlers: ExecStreamHandlers,
+  ): ExecStreamHandle {
+    if (this.ended) throw new SessionClosed('session ended');
+    if (!this.welcomed) throw new Error('cannot open stream before Welcome');
+    const id = this.nextStreamId;
+    this.nextStreamId += 2;
+    return this.openExecStream(id, start, handlers);
+  }
+
+  /** Reverse-opens a file mount stream on the client (even stream ID, RBEP v1 §4). */
+  openFs(
+    mount: MessageInitShape<typeof FsMountSchema>,
+    handlers?: FsStreamHandlers,
+  ): FsStreamHandle {
+    if (this.ended) throw new SessionClosed('session ended');
+    if (!this.welcomed) throw new Error('cannot open stream before Welcome');
+    const id = this.nextStreamId;
+    this.nextStreamId += 2;
+    return this.openFsStream(id, mount, handlers);
+  }
+
+  /** Reverse-opens a piped process on the client with Web Streams and credit backpressure. */
+  exec(argv: string[], options?: ExecOptions): ExecProcess {
+    return createExecProcess(this, argv, options);
+  }
+
+  /** Reverse-opens an interactive PTY session on the client with Web Streams and credit backpressure. */
+  pty(argv: string[] = [], options?: PtyOptions): PtySession {
+    return createPtySession(this, argv, options);
   }
 
   protected dispatch(frame: Frame) {
@@ -94,32 +134,9 @@ export class ServerSession extends SessionCore<OpenStream> {
       this.sessionFrame(frame);
       return;
     }
-    if (frame.body.case === 'open') {
-      this.openStream(frame.stream, frame.body.value);
-      return;
-    }
-    const stream = this.streams.get(frame.stream);
-    if (!stream) {
-      // A frame for a stream that already ended crossed its close; drop it.
-      return;
-    }
-    switch (frame.body.case) {
-      case 'credit': {
-        stream.sendAvailable += Number(frame.body.value.bytes);
-        this.drainSendWaiters();
-        return;
-      }
-      case 'close': {
-        this.streams.delete(frame.stream);
-        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
-        stream.handler?.closed({ code: frame.body.value.code, message: frame.body.value.message });
-        return;
-      }
-      default: {
-        if (this.consumed(frame, stream) === undefined) return;
-        stream.handler?.frame(frame);
-      }
-    }
+    this.dispatchStreamFrame(frame, (id, open) => {
+      this.handleIncomingOpen(id, open, 1, 'client', this.granted, this.options.open);
+    });
   }
 
   private hello(hello: Hello) {
@@ -161,55 +178,7 @@ export class ServerSession extends SessionCore<OpenStream> {
     this.startPinger();
   }
 
-  private openStream(id: number, open: StreamOpen) {
-    if (id % 2 === 0 || this.streams.has(id)) {
-      this.finish(StatusCode.INVALID, `stream ${id} cannot be opened by the client`);
-      return;
-    }
-    const stream: OpenStream = {
-      closedBySelf: false,
-      recvRemaining: initialStreamCredit(this.ownFrameLimit),
-      sendAvailable: initialStreamCredit(this.peerFrameLimit),
-    };
-    this.streams.set(id, stream);
-    const context: StreamContext = {
-      close: (code, message = '') => {
-        if (stream.closedBySelf || !this.streams.has(id)) return;
-        stream.closedBySelf = true;
-        this.streams.delete(id);
-        this.rejectWaitersFor(stream, new SessionClosed('stream closed'));
-        this.enqueue(
-          create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
-        );
-      },
-      granted: this.granted,
-      id,
-      ownFrameLimit: this.ownFrameLimit,
-      peerFrameLimit: this.peerFrameLimit,
-      send: (body) => this.sendOnStream(id, stream, body),
-    };
-    try {
-      stream.handler = this.options.open(open, context);
-    } catch (error) {
-      const refusal =
-        error instanceof Refusal ? error : new Refusal(StatusCode.INTERNAL, String(error));
-      context.close(refusal.code, refusal.message);
-    }
-  }
-
   protected onFinish(reason: { code: StatusCode; message: string }) {
-    for (const stream of this.streams.values()) {
-      stream.handler?.closed(reason);
-    }
-  }
-}
-
-/** Thrown by `open` to refuse a stream with a status. */
-export class Refusal extends Error {
-  constructor(
-    readonly code: StatusCode,
-    message: string,
-  ) {
-    super(message);
+    this.notifyStreamsClosed(reason);
   }
 }
