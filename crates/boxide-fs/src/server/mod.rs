@@ -10,27 +10,24 @@
 //!   unlink/rename, NTFS `FileId` inode mapping, and in-process advisory locks.
 
 mod backend;
+mod builder;
 mod dispatch;
 mod policy;
+mod session;
 pub(crate) mod watch;
 
-#[cfg(test)]
-mod tests;
-
+pub use builder::HostFsBuilder;
 pub use policy::PathPolicy;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use boxide_proto::rbep::v1;
-use futures_util::{Stream, StreamExt};
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 use crate::capabilities::FsCapabilities;
 use crate::confinement::{ConfinementError, RootConfinement};
 use crate::sync::lock;
-use crate::wire::{DEFAULT_MAX_IO_BYTES, FileName, ROOT_INO, errno, fs_err};
+use crate::wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO, errno, fs_err};
 
 use backend::PlatformFs;
 
@@ -49,147 +46,13 @@ pub(super) struct HostFsInner {
   pub(super) self_echo: watch::SelfEchoFilter,
 }
 
-/// Fluent builder for configuring and opening a [`HostFs`] mount.
-pub struct HostFsBuilder {
-  root: PathBuf,
-  writable: bool,
-  lock_mode: v1::FsLockMode,
-  confinement: Option<RootConfinement>,
-  policy: Option<PathPolicy>,
-}
-
-impl HostFsBuilder {
-  /// Create a new builder targeting `root` (writable, `FsLockMode::Local` by default).
-  pub fn new(root: impl Into<PathBuf>) -> Self {
-    Self {
-      root: root.into(),
-      writable: true,
-      lock_mode: v1::FsLockMode::Local,
-      confinement: None,
-      policy: None,
-    }
-  }
-
-  /// Configure whether mutating operations are rejected with `EROFS`.
-  pub fn read_only(mut self, read_only: bool) -> Self {
-    self.writable = !read_only;
-    self
-  }
-
-  /// Configure whether mutating operations are permitted.
-  pub fn writable(mut self, writable: bool) -> Self {
-    self.writable = writable;
-    self
-  }
-
-  /// Configure the negotiated advisory lock mode for this mount.
-  pub fn lock_mode(mut self, lock_mode: v1::FsLockMode) -> Self {
-    self.lock_mode = lock_mode;
-    self
-  }
-
-  /// Validate `root` against an existing [`RootConfinement`] policy.
-  pub fn confinement(mut self, confinement: RootConfinement) -> Self {
-    self.confinement = Some(confinement);
-    self
-  }
-
-  /// Attach a [`PathPolicy`] enforcing path exclusions and read-only subtrees.
-  pub fn policy(mut self, policy: PathPolicy) -> Self {
-    self.policy = Some(policy);
-    self
-  }
-
-  /// Open the backing filesystem and construct the [`HostFs`] server handle.
-  pub fn build(self) -> crate::Result<HostFs> {
-    let (root, probed_caps, confinement) = if let Some(confinement) = self.confinement {
-      let canonical_root = confinement.resolve(&self.root)?;
-      let capabilities = FsCapabilities::probe(Some(&canonical_root)).map_err(|source| crate::Error::CapabilityProbe {
-        path: canonical_root.clone(),
-        source,
-      })?;
-      (canonical_root, Some(capabilities), Some(confinement))
-    } else {
-      (self.root, None, None)
-    };
-
-    let metadata = std::fs::symlink_metadata(&root)?;
-    let (backend, file_root) = if metadata.is_file() {
-      let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-      let name = root.file_name().and_then(|s| s.to_str()).ok_or_else(|| fs_err(errno::EINVAL, "non-UTF-8 mount filename"))?;
-      let backend = PlatformFs::open(parent)?;
-      let attr = backend.lookup(ROOT_INO, FileName::parse(name)?)?;
-      if attr.kind != v1::FsFileType::Regular as i32 {
-        return Err(fs_err(errno::EINVAL, "mount source must be a regular file").into());
-      }
-      (backend, Some(attr))
-    } else {
-      (PlatformFs::open(&root)?, None)
-    };
-
-    let case_insensitive = backend.case_insensitive();
-    let policy = self.policy.filter(|p| !p.is_empty()).map(|p| {
-      if case_insensitive {
-        p.with_case_insensitive(true)
-      } else {
-        p
-      }
-    });
-    let mut paths = policy::InodePaths::default();
-    if let Some(ref attr) = file_root {
-      paths.record(attr.ino, String::new());
-    }
-    let effective_lock_mode = match self.lock_mode {
-      v1::FsLockMode::Unspecified => v1::FsLockMode::Local,
-      other => other,
-    };
-
-    let mut capabilities = probed_caps.unwrap_or_else(|| {
-      FsCapabilities::probe(if metadata.is_dir() {
-        Some(root.as_path())
-      } else {
-        None
-      })
-      .unwrap_or(FsCapabilities {
-        case_sensitive: !case_insensitive,
-        symlink: cfg!(unix),
-        hard_link: cfg!(unix) || cfg!(windows),
-        rename_replace_open: cfg!(unix) || cfg!(windows),
-        locks: cfg!(unix) || cfg!(windows),
-        ownership: false,
-        compound: true,
-        prefetch_tree: true,
-        watch: cfg!(unix) || cfg!(windows),
-      })
-    });
-    capabilities.case_sensitive = !case_insensitive;
-
-    Ok(HostFs {
-      inner: Arc::new(HostFsInner {
-        backend,
-        root_path: root,
-        confinement,
-        capabilities,
-        file_root,
-        writable: self.writable,
-        lock_mode: effective_lock_mode,
-        generation: 1,
-        case_insensitive,
-        policy,
-        paths: Mutex::new(paths),
-        self_echo: watch::SelfEchoFilter::default(),
-      }),
-    })
-  }
-}
-
 /// Host-side RBEP v1 filesystem server.
 ///
 /// Cloneable handle backed by an `Arc`, safe to share across concurrent Tokio
 /// tasks handling a multiplexed RBEP v1 file stream.
 #[derive(Clone)]
 pub struct HostFs {
-  inner: Arc<HostFsInner>,
+  pub(super) inner: Arc<HostFsInner>,
 }
 
 impl HostFs {
@@ -371,7 +234,7 @@ impl HostFs {
     self.build_mounted_reply(lock_mode, None)
   }
 
-  fn mounted_reply_with_watch(&self, watch_supported: bool) -> v1::FsMounted {
+  pub(super) fn mounted_reply_with_watch(&self, watch_supported: bool) -> v1::FsMounted {
     self.build_mounted_reply(self.inner.lock_mode, Some(watch_supported))
   }
 
@@ -416,83 +279,151 @@ impl HostFs {
       Err(join_err) => err_response(id, fs_err(errno::EIO, format!("fs worker failed: {join_err}"))),
     }
   }
-
-  /// Serve a multiplexed RBEP v1 file stream: opens the mount described by
-  /// `mount_req`, emits the initial `id = 0` `FsMounted` frame, starts the
-  /// host watcher (for writable directory mounts), and dispatches incoming
-  /// `FsRequest`s concurrently onto Tokio tasks.
-  pub async fn serve_stream<In, E, OpenFn>(mount_req: v1::FsMount, mut incoming: In, outbound: mpsc::Sender<v1::FsResponse>, open_fs: OpenFn)
-  where
-    In: Stream<Item = Result<v1::FsRequest, E>> + Unpin + Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    OpenFn: FnOnce(&v1::FsMount) -> Result<HostFs, v1::FsError> + Send,
-  {
-    let fs = match open_fs(&mount_req) {
-      Ok(fs) => fs,
-      Err(err) => {
-        let _ = outbound.send(err_response(0, err)).await;
-        return;
-      }
-    };
-
-    let watch_ready = Arc::new(tokio::sync::Notify::new());
-    let watcher = if !fs.is_read_only() && !fs.is_file_root() {
-      watch::start_watch(fs.clone(), outbound.clone(), Arc::clone(&watch_ready)).await
-    } else {
-      None
-    };
-    let watch_supported = watcher.is_some();
-
-    if outbound
-      .send(v1::FsResponse {
-        id: 0,
-        body: Some(v1::fs_response::Body::Mounted(fs.mounted_reply_with_watch(watch_supported))),
-      })
-      .await
-      .is_err()
-    {
-      return;
-    }
-    watch_ready.notify_one();
-
-    let mut tasks = JoinSet::new();
-    while let Some(item) = incoming.next().await {
-      match item {
-        Ok(req) => {
-          if let Some(v1::fs_request::Body::WatchControl(ctrl)) = &req.body {
-            if let Some(w) = &watcher {
-              w.apply_control(ctrl);
-            }
-            let _ = outbound
-              .send(v1::FsResponse {
-                id: req.id,
-                body: Some(v1::fs_response::Body::Ok(v1::FsOk {})),
-              })
-              .await;
-            continue;
-          }
-          let fs = fs.clone();
-          let tx = outbound.clone();
-          tasks.spawn(async move {
-            let resp = fs.handle(req).await;
-            let _ = tx.send(resp).await;
-          });
-        }
-        Err(err) => {
-          tracing::debug!("fs session stream error: {err}");
-          break;
-        }
-      }
-      while tasks.try_join_next().is_some() {}
-    }
-
-    while tasks.join_next().await.is_some() {}
-  }
 }
 
-fn err_response(id: u64, err: v1::FsError) -> v1::FsResponse {
+pub(super) fn err_response(id: u64, err: v1::FsError) -> v1::FsResponse {
   v1::FsResponse {
     id,
     body: Some(v1::fs_response::Body::Error(err)),
+  }
+}
+
+#[cfg(test)]
+mod whitebox_tests {
+  use super::*;
+  use crate::wire::linux_flags;
+
+  fn req(body: v1::fs_request::Body) -> v1::FsRequest {
+    v1::FsRequest { id: 1, body: Some(body) }
+  }
+
+  #[tokio::test]
+  async fn repro_f7_self_echo_does_not_swallow_external_host_write_within_200ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fmt.rs");
+    std::fs::write(&file, b"fn main(){}").unwrap();
+    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+
+    let entry = match fs
+      .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
+        parent: ROOT_INO,
+        name: b"fmt.rs".to_vec(),
+      })))
+      .await
+      .body
+    {
+      Some(v1::fs_response::Body::Entry(e)) => e,
+      other => panic!("unexpected: {other:?}"),
+    };
+    let ino = entry.attr.unwrap().ino;
+    let fh = match fs
+      .handle(req(v1::fs_request::Body::Open(v1::FsOpen {
+        ino,
+        flags: linux_flags::O_RDWR,
+        writeback: false,
+      })))
+      .await
+      .body
+    {
+      Some(v1::fs_response::Body::Opened(o)) => o.fh,
+      other => panic!("unexpected: {other:?}"),
+    };
+    match fs
+      .handle(req(v1::fs_request::Body::Write(v1::FsWrite {
+        ino,
+        fh,
+        offset: 0,
+        data: b"fn main() { 1 }".to_vec(),
+      })))
+      .await
+      .body
+    {
+      Some(v1::fs_response::Body::Written(w)) => assert_eq!(w.written, 15),
+      other => panic!("expected Written for guest write, got {other:?}"),
+    }
+
+    // Immediately (<200ms) an external host formatter modifies the file to a different size/content.
+    std::fs::write(&file, b"fn main() {\n    let formatted = 1;\n}\n").unwrap();
+
+    // A state-aware self-echo filter must NOT suppress this external modification.
+    assert!(!fs.is_recent_self_echo("fmt.rs"), "external host write within 200ms of guest write was wrongly swallowed as self-echo");
+  }
+
+  #[tokio::test]
+  async fn repro_f15b_watch_resolve_survives_external_host_dir_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("dir_a")).unwrap();
+    std::fs::write(dir.path().join("dir_a/file.txt"), b"v1").unwrap();
+    let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+
+    let dir_ino = match fs
+      .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
+        parent: ROOT_INO,
+        name: b"dir_a".to_vec(),
+      })))
+      .await
+      .body
+    {
+      Some(v1::fs_response::Body::Entry(e)) => e.attr.unwrap().ino,
+      other => panic!("unexpected: {other:?}"),
+    };
+    let file_ino = match fs
+      .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
+        parent: dir_ino,
+        name: b"file.txt".to_vec(),
+      })))
+      .await
+      .body
+    {
+      Some(v1::fs_response::Body::Entry(e)) => e.attr.unwrap().ino,
+      other => panic!("unexpected: {other:?}"),
+    };
+
+    std::fs::rename(dir.path().join("dir_a"), dir.path().join("dir_b")).unwrap();
+    std::fs::write(dir.path().join("dir_b/file.txt"), b"v2-after-rename").unwrap();
+
+    let (resolved_ino, resolved_parent, resolved_name) = fs.resolve_watch_inodes("dir_b/file.txt");
+    assert_eq!(resolved_name, "file.txt");
+    assert_eq!(resolved_ino, file_ino, "watch inode resolution must find live file_ino after external parent rename");
+    assert_eq!(resolved_parent, dir_ino, "watch parent resolution must find live dir_ino after external rename");
+  }
+
+  #[tokio::test]
+  async fn repro_f8_prefetch_tree_on_subdirectory_enforces_policy_and_records_full_rel_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/secret.txt"), "top-secret").unwrap();
+    std::fs::write(dir.path().join("sub/visible.txt"), "hello").unwrap();
+
+    let policy = PathPolicy::new(dir.path(), vec!["sub/secret.txt".to_string()], Vec::new());
+    let fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+
+    let sub_resp = fs
+      .handle(req(v1::fs_request::Body::Lookup(v1::FsLookup {
+        parent: ROOT_INO,
+        name: b"sub".to_vec(),
+      })))
+      .await;
+    let Some(v1::fs_response::Body::Entry(sub_entry)) = sub_resp.body else {
+      panic!("expected Entry for sub, got {:?}", sub_resp.body);
+    };
+    let sub_ino = sub_entry.attr.unwrap().ino;
+
+    let pf_resp = fs
+      .handle(req(v1::fs_request::Body::PrefetchTree(v1::FsPrefetchTree {
+        ino: sub_ino,
+        max_depth: 2,
+        max_dirs: 16,
+        skip_names: Vec::new(),
+      })))
+      .await;
+    let Some(v1::fs_response::Body::PrefetchTree(reply)) = pf_resp.body else {
+      panic!("expected PrefetchTreeReply, got {:?}", pf_resp.body);
+    };
+    let names: Vec<String> = reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned())).collect();
+    assert!(!names.iter().any(|n| n == "secret.txt"), "excluded sub/secret.txt leaked via PrefetchTree(sub_ino): {names:?}");
+    assert!(names.iter().any(|n| n == "visible.txt"));
+    let (vis_ino, _, _) = fs.resolve_watch_inodes("sub/visible.txt");
+    assert_ne!(vis_ino, 0, "PrefetchTree(sub_ino) must record full relative path sub/visible.txt");
   }
 }

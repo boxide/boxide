@@ -262,3 +262,19 @@ pub(crate) fn io_error_to_linux_errno(err: &std::io::Error) -> i32 {
     _ => errno::EIO,
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn filename_validation_rejects_escapes_and_nul() {
+    for bad in ["", ".", "..", "a/b", "/abs", "bad\0name"] {
+      let err = FileName::parse(bad).expect_err(&format!("should reject {bad:?}"));
+      assert_eq!(err.errno, errno::EINVAL);
+    }
+    assert_eq!(FileName::parse("hello.txt").unwrap().as_str(), "hello.txt");
+    assert_eq!(FileName::parse(".hidden").unwrap().as_str(), ".hidden");
+    assert_eq!(FileName::parse("..dots").unwrap().as_str(), "..dots");
+  }
+}

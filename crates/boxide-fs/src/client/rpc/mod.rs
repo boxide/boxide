@@ -2,7 +2,9 @@
 //!
 //! Each outbound [`FsRequest`] receives a monotonic `id` correlated to a
 //! `oneshot` waiter. Unsolicited server-pushed [`FsEventBatch`] frames arrive
-//! with `id = 0` and are forwarded to [`FsRpcClient::take_events_rx`].
+//! with `id = 0` and are consumed via [`FsRpcClient::recv_events`].
+
+mod driver;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,19 +19,17 @@ use boxide_proto::rbep::v1::{
   FsReadDirPlus, FsReadDirPlusReply, FsReadLink, FsRelease, FsRename, FsRequest, FsResponse, FsRmdir, FsSetAttr, FsSetLock, FsStatFs,
   FsStatFsReply, FsSymlink, FsUnlink, FsWatchControl, FsWrite, FsWritten, fs_request, fs_response,
 };
-use futures_util::{Stream, StreamExt as _};
+use futures_util::Stream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::sync::lock;
 use crate::wire::errno::{EIO, EPROTO};
 
+use driver::{PendingMap, PendingState, ReconnectConfig, StreamState, fail_all_and_cancel, read_mounted_stream, run_session_loop};
+
 /// Default window for reconnecting a dropped RBEP v1 file stream.
 pub const DEFAULT_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
-
-const RETRY_MIN: Duration = Duration::from_millis(250);
-const RETRY_MAX: Duration = Duration::from_secs(5);
-const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Boxed inbound `FsResponse` stream returned by a [`SessionConnector`].
 pub type SessionResponseStream = Pin<Box<dyn Stream<Item = Result<FsResponse, String>> + Send + 'static>>;
@@ -40,38 +40,16 @@ pub type ConnectedSession = (mpsc::Sender<FsRequest>, SessionResponseStream);
 /// Async factory that opens a fresh RBEP v1 file stream on reconnect.
 pub type SessionConnector = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<ConnectedSession, String>> + Send>> + Send + Sync>;
 
-struct ReconnectConfig {
-  connector: SessionConnector,
-  window: Duration,
-}
-
-#[derive(Clone)]
-enum StreamState {
-  Connected {
-    tx: mpsc::Sender<FsRequest>,
-    epoch: u64,
-  },
-  Reconnecting,
-  Closed,
-}
-
-struct PendingState {
-  epoch: u64,
-  reconnecting: bool,
-  waiters: HashMap<u64, oneshot::Sender<Result<FsResponse, i32>>>,
-}
-
-type PendingMap = Mutex<PendingState>;
-
 /// Multiplexed async RPC client for an RBEP v1 file stream, with optional
 /// transparent reconnection across transient disconnects.
+#[must_use = "dropping an FsRpcClient cancels the underlying RBEP file session"]
 pub struct FsRpcClient {
   state_tx: watch::Sender<StreamState>,
   state_rx: watch::Receiver<StreamState>,
   next_id: Arc<AtomicU64>,
   epoch: Arc<AtomicU64>,
   watch_seq: Arc<AtomicU64>,
-  events_rx: Mutex<Option<mpsc::UnboundedReceiver<FsEventBatch>>>,
+  events_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<FsEventBatch>>,
   pending: Arc<PendingMap>,
   cancel: CancellationToken,
   reconnectable: bool,
@@ -86,21 +64,11 @@ impl Drop for FsRpcClient {
 impl FsRpcClient {
   /// Reads the initial `id = 0` `FsMounted` handshake frame from `rx` (skipping
   /// any early `FsEvents` frames) and returns `(FsMounted, remaining_stream)`.
-  pub async fn read_mounted<S>(mut rx: S) -> Result<(FsMounted, S), i32>
+  pub async fn read_mounted<S>(rx: S) -> Result<(FsMounted, S), i32>
   where
     S: Stream<Item = Result<FsResponse, String>> + Unpin,
   {
-    loop {
-      match rx.next().await {
-        Some(Ok(resp)) => match resp.body {
-          Some(fs_response::Body::Mounted(m)) if resp.id == 0 => return Ok((m, rx)),
-          Some(fs_response::Body::FsEvents(_)) if resp.id == 0 => continue,
-          Some(fs_response::Body::Error(err)) => return Err(if err.errno != 0 { err.errno } else { EIO }),
-          _ => return Err(EPROTO),
-        },
-        Some(Err(_)) | None => return Err(EIO),
-      }
-    }
+    read_mounted_stream(rx).await
   }
 
   /// Constructs a multiplexed client over an outbound request channel and an
@@ -162,15 +130,22 @@ impl FsRpcClient {
       next_id,
       epoch,
       watch_seq,
-      events_rx: Mutex::new(Some(events_rx)),
+      events_rx: tokio::sync::Mutex::new(events_rx),
       pending,
       cancel,
       reconnectable,
     })
   }
 
-  /// Returns a [`CancellationToken`] that fires when the session terminates permanently.
-  pub fn cancelled(&self) -> CancellationToken {
+  /// Waits until the session terminates permanently (disconnect without
+  /// reconnect, reconnect window exhausted, or explicit cancellation).
+  pub async fn cancelled(&self) {
+    self.cancel.cancelled().await;
+  }
+
+  /// Internal cancellation token used by the FUSE mount lifecycle.
+  #[cfg(target_os = "linux")]
+  pub(crate) fn cancel_token(&self) -> CancellationToken {
     self.cancel.clone()
   }
 
@@ -189,10 +164,15 @@ impl FsRpcClient {
     self.watch_seq.load(Ordering::Acquire)
   }
 
-  /// Takes the single-consumer receiver for server-pushed [`FsEventBatch`]
-  /// notifications on this bidirectional session stream.
-  pub fn take_events_rx(&self) -> Option<mpsc::UnboundedReceiver<FsEventBatch>> {
-    lock(&self.events_rx).take()
+  /// Receives the next server-pushed [`FsEventBatch`] notification on this
+  /// bidirectional session stream, returning an error if the session ends or
+  /// is cancelled.
+  pub async fn recv_events(&self) -> crate::Result<FsEventBatch> {
+    let mut rx = self.events_rx.lock().await;
+    tokio::select! {
+      batch = rx.recv() => batch.ok_or_else(|| crate::Error::backend(EIO, "fs event stream closed")),
+      () = self.cancel.cancelled() => Err(crate::Error::backend(EIO, "fs session cancelled")),
+    }
   }
 
   /// Sends an [`FsWatchControl`] request to toggle or tune host-side watching.
@@ -566,174 +546,5 @@ impl FsRpcClient {
       fs_response::Body::Ok(_) => Ok(()),
       _ => Err(EPROTO),
     }
-  }
-}
-
-enum AttemptResult {
-  Connected(mpsc::Sender<FsRequest>, SessionResponseStream),
-  Retry(String),
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_session_loop(
-  mut rx: SessionResponseStream,
-  reconnect: Option<ReconnectConfig>,
-  pending: Arc<PendingMap>,
-  cancel: CancellationToken,
-  state_tx: watch::Sender<StreamState>,
-  epoch_counter: Arc<AtomicU64>,
-  watch_seq: Arc<AtomicU64>,
-  events_tx: mpsc::UnboundedSender<FsEventBatch>,
-) {
-  loop {
-    let disconnect_reason = loop {
-      let item = tokio::select! {
-        item = rx.next() => item,
-        () = cancel.cancelled() => {
-          fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
-          return;
-        }
-      };
-      match item {
-        Some(Ok(resp)) => {
-          if let Some(fs_response::Body::FsEvents(batch)) = resp.body {
-            watch_seq.fetch_max(batch.seq, Ordering::AcqRel);
-            let _ = events_tx.send(batch);
-            continue;
-          }
-          let waiter = lock(&pending).waiters.remove(&resp.id);
-          if let Some(waiter) = waiter {
-            let result = match resp.body {
-              Some(fs_response::Body::Error(err)) => {
-                let code = if err.errno != 0 { err.errno } else { EIO };
-                Err(code)
-              }
-              _ => Ok(resp),
-            };
-            let _ = waiter.send(result);
-          }
-        }
-        Some(Err(status)) => {
-          break format!("stream error: {status}");
-        }
-        None => {
-          break "stream closed".to_string();
-        }
-      }
-    };
-
-    let Some(cfg) = &reconnect else {
-      tracing::debug!("fs session disconnected ({disconnect_reason})");
-      fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
-      return;
-    };
-
-    tracing::warn!("fs session lost ({disconnect_reason}); reconnecting for up to {:?}", cfg.window);
-    begin_reconnect(&pending, &state_tx, EIO);
-
-    match reconnect_session(cfg, &cancel).await {
-      Some((new_tx, new_rx)) => {
-        let new_epoch = {
-          let mut state = lock(&pending);
-          state.epoch += 1;
-          state.reconnecting = false;
-          state.epoch
-        };
-        watch_seq.store(0, Ordering::Release);
-        epoch_counter.store(new_epoch, Ordering::Release);
-        tracing::info!("fs session reconnected (epoch {new_epoch})");
-        state_tx.send_replace(StreamState::Connected {
-          tx: new_tx,
-          epoch: new_epoch,
-        });
-        rx = new_rx;
-      }
-      None => {
-        fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
-        return;
-      }
-    }
-  }
-}
-
-async fn reconnect_session(cfg: &ReconnectConfig, cancel: &CancellationToken) -> Option<ConnectedSession> {
-  let deadline = tokio::time::Instant::now() + cfg.window;
-  let mut delay = RETRY_MIN;
-  loop {
-    let now = tokio::time::Instant::now();
-    let remaining = deadline.saturating_duration_since(now);
-    let attempt_timeout = remaining.min(RECONNECT_ATTEMPT_TIMEOUT);
-
-    let outcome = tokio::select! {
-      () = cancel.cancelled() => return None,
-      res = tokio::time::timeout(attempt_timeout, attempt_reconnect(cfg)) => {
-        match res {
-          Ok(outcome) => outcome,
-          Err(_) => AttemptResult::Retry("reconnect attempt timed out".into()),
-        }
-      }
-    };
-
-    match outcome {
-      AttemptResult::Connected(tx, rx) => return Some((tx, rx)),
-      AttemptResult::Retry(err) => {
-        tracing::debug!("fs session reconnect attempt failed: {err}");
-      }
-    }
-
-    let now = tokio::time::Instant::now();
-    if now >= deadline {
-      tracing::warn!("fs session did not reconnect within {:?}; unmounting", cfg.window);
-      return None;
-    }
-    let sleep_for = delay.min(deadline - now);
-    tokio::select! {
-      () = cancel.cancelled() => return None,
-      () = tokio::time::sleep(sleep_for) => {}
-    }
-    delay = (delay * 2).min(RETRY_MAX);
-  }
-}
-
-async fn attempt_reconnect(cfg: &ReconnectConfig) -> AttemptResult {
-  let (tx, mut rx) = match (cfg.connector)().await {
-    Ok(pair) => pair,
-    Err(err) => return AttemptResult::Retry(err),
-  };
-
-  loop {
-    match rx.next().await {
-      Some(Ok(resp)) => match resp.body {
-        Some(fs_response::Body::FsEvents(_)) if resp.id == 0 => continue,
-        Some(fs_response::Body::Mounted(_)) if resp.id == 0 => {
-          return AttemptResult::Connected(tx, rx);
-        }
-        Some(fs_response::Body::Error(err)) => {
-          return AttemptResult::Retry(format!("FsMount failed (errno {}): {}", err.errno, err.message));
-        }
-        _ => return AttemptResult::Retry("unexpected response awaiting FsMounted".into()),
-      },
-      Some(Err(status)) => return AttemptResult::Retry(format!("stream error during FsMount: {status}")),
-      None => return AttemptResult::Retry("stream closed before FsMounted".into()),
-    }
-  }
-}
-
-fn begin_reconnect(pending: &PendingMap, state_tx: &watch::Sender<StreamState>, errno: i32) {
-  state_tx.send_replace(StreamState::Reconnecting);
-  let mut state = lock(pending);
-  state.reconnecting = true;
-  for (_, waiter) in state.waiters.drain() {
-    let _ = waiter.send(Err(errno));
-  }
-}
-
-fn fail_all_and_cancel(pending: &PendingMap, cancel: &CancellationToken, state_tx: &watch::Sender<StreamState>, errno: i32) {
-  cancel.cancel();
-  state_tx.send_replace(StreamState::Closed);
-  let mut state = lock(pending);
-  state.reconnecting = false;
-  for (_, waiter) in state.waiters.drain() {
-    let _ = waiter.send(Err(errno));
   }
 }
