@@ -24,7 +24,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-backon = "1.6"
+backon = "1.7"
 boxide-exec = { path = "crates/boxide-exec" }
 boxide-fs = { path = "crates/boxide-fs" }
 boxide-proto = { path = "crates/boxide-proto" }
@@ -35,11 +35,11 @@ futures-util = "0.3"
 fuser = { version = "0.19", default-features = false }
 globset = "0.4"
 libc = "0.2"
-napi = { version = "2", default-features = false, features = ["napi8"] }
+napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-build = "2"
-napi-derive = "2"
-nix = { version = "0.30", features = ["signal"] }
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+napi-derive = "3"
+nix = { version = "0.32", features = ["signal"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 portable-pty = "0.9"
 process-wrap = { version = "11", features = ["tokio1"] }
 prost = "0.14"
