@@ -3,7 +3,7 @@
   "type": "module",
   "version": "0.1.1",
   "private": true,
-  "packageManager": "pnpm@12.18.0",
+  "packageManager": "pnpm@12.28.0",
   "scripts": {
     "build": "pnpm -r --filter \"./js/packages/*\" --if-present build",
     "generate:proto": "cd proto && buf generate --template buf.gen.yaml",
