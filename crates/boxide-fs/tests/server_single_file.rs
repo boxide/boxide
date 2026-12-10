@@ -220,4 +220,3 @@ async fn single_file_read_only_mount_rejects_truncation_and_writes() {
   );
   assert_eq!(std::fs::read(&path).unwrap(), b"keep");
 }
-

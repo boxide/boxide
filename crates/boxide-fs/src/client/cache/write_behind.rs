@@ -229,164 +229,162 @@ impl<S: WriteSink> WriteBehind<S> {
 
 #[cfg(test)]
 mod tests {
+  use super::*;
   use std::sync::atomic::AtomicUsize;
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
   use tokio::sync::Notify;
-  use super::*;
 
-
-struct MockWriteSink {
-  inflight: AtomicUsize,
-  max_inflight: AtomicUsize,
-  writes: Mutex<HashMap<u64, Vec<u8>>>,
-  gate: Option<Arc<Notify>>,
-  fail_offset: Option<(u64, i32)>,
-}
-
-impl MockWriteSink {
-  fn new(gate: Option<Arc<Notify>>, fail_offset: Option<(u64, i32)>) -> Arc<Self> {
-    Arc::new(Self {
-      inflight: AtomicUsize::new(0),
-      max_inflight: AtomicUsize::new(0),
-      writes: Mutex::new(HashMap::new()),
-      gate,
-      fail_offset,
-    })
+  struct MockWriteSink {
+    inflight: AtomicUsize,
+    max_inflight: AtomicUsize,
+    writes: Mutex<HashMap<u64, Vec<u8>>>,
+    gate: Option<Arc<Notify>>,
+    fail_offset: Option<(u64, i32)>,
   }
-}
 
-#[async_trait::async_trait]
-impl WriteSink for MockWriteSink {
-  async fn write_chunk(&self, _ino: u64, _fh: u64, offset: u64, data: Vec<u8>) -> Result<u32, i32> {
-    let cur = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
-    self.max_inflight.fetch_max(cur, Ordering::SeqCst);
-
-    if let Some(gate) = &self.gate {
-      gate.notified().await;
+  impl MockWriteSink {
+    fn new(gate: Option<Arc<Notify>>, fail_offset: Option<(u64, i32)>) -> Arc<Self> {
+      Arc::new(Self {
+        inflight: AtomicUsize::new(0),
+        max_inflight: AtomicUsize::new(0),
+        writes: Mutex::new(HashMap::new()),
+        gate,
+        fail_offset,
+      })
     }
+  }
 
-    self.inflight.fetch_sub(1, Ordering::SeqCst);
+  #[async_trait::async_trait]
+  impl WriteSink for MockWriteSink {
+    async fn write_chunk(&self, _ino: u64, _fh: u64, offset: u64, data: Vec<u8>) -> Result<u32, i32> {
+      let cur = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+      self.max_inflight.fetch_max(cur, Ordering::SeqCst);
 
-    if let Some((bad_offset, errno)) = self.fail_offset
-      && offset == bad_offset
-    {
-      return Err(errno);
+      if let Some(gate) = &self.gate {
+        gate.notified().await;
+      }
+
+      self.inflight.fetch_sub(1, Ordering::SeqCst);
+
+      if let Some((bad_offset, errno)) = self.fail_offset
+        && offset == bad_offset
+      {
+        return Err(errno);
+      }
+
+      let len = data.len() as u32;
+      self.writes.lock().unwrap().insert(offset, data);
+      Ok(len)
     }
-
-    let len = data.len() as u32;
-    self.writes.lock().unwrap().insert(offset, data);
-    Ok(len)
   }
-}
 
-#[tokio::test]
-async fn write_behind_pipelines_concurrently_and_orders_flush_barrier() {
-  let gate = Arc::new(Notify::new());
-  let sink = MockWriteSink::new(Some(Arc::clone(&gate)), None);
-  let wb = WriteBehind::new(Arc::clone(&sink));
+  #[tokio::test]
+  async fn write_behind_pipelines_concurrently_and_orders_flush_barrier() {
+    let gate = Arc::new(Notify::new());
+    let sink = MockWriteSink::new(Some(Arc::clone(&gate)), None);
+    let wb = WriteBehind::new(Arc::clone(&sink));
 
-  assert!(!wb.has_written(7).await);
+    assert!(!wb.has_written(7).await);
 
-  // Enqueue 4 chunks; none have finished yet because `gate` is held.
-  for i in 0..4u64 {
-    let written = wb.write(1, 7, i * 1024, vec![i as u8; 1024]).await.unwrap();
-    assert_eq!(written, 1024);
+    // Enqueue 4 chunks; none have finished yet because `gate` is held.
+    for i in 0..4u64 {
+      let written = wb.write(1, 7, i * 1024, vec![i as u8; 1024]).await.unwrap();
+      assert_eq!(written, 1024);
+    }
+    assert!(wb.has_written(7).await);
+
+    // Give spawned tasks a moment to enter `write_chunk` concurrently.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(sink.max_inflight.load(Ordering::SeqCst) >= 2, "expected concurrent pipelined writes");
+
+    // Start flush barrier while writes are still in flight, then release gate.
+    let flush_task = {
+      let wb_flush = async { wb.flush(7).await };
+      let release_gate = async {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        gate.notify_waiters();
+      };
+      let (res, ()) = tokio::join!(wb_flush, release_gate);
+      res
+    };
+    flush_task.unwrap();
+
+    let recorded = sink.writes.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    for i in 0..4u64 {
+      assert_eq!(recorded.get(&(i * 1024)).unwrap(), &vec![i as u8; 1024]);
+    }
   }
-  assert!(wb.has_written(7).await);
 
-  // Give spawned tasks a moment to enter `write_chunk` concurrently.
-  tokio::time::sleep(Duration::from_millis(20)).await;
-  assert!(sink.max_inflight.load(Ordering::SeqCst) >= 2, "expected concurrent pipelined writes");
+  #[tokio::test]
+  async fn write_behind_propagates_first_error_on_flush() {
+    const ENOSPC: i32 = 28;
+    let sink = MockWriteSink::new(None, Some((1024, ENOSPC)));
+    let wb = WriteBehind::new(Arc::clone(&sink));
 
-  // Start flush barrier while writes are still in flight, then release gate.
-  let flush_task = {
-    let wb_flush = async { wb.flush(7).await };
-    let release_gate = async {
+    wb.write(1, 9, 0, vec![1; 1024]).await.unwrap();
+    wb.write(1, 9, 1024, vec![2; 1024]).await.unwrap();
+
+    let err = wb.flush(9).await.unwrap_err();
+    assert_eq!(err, ENOSPC);
+  }
+
+  // ROOT CAUSE:
+  //
+  // Path-based `stat(path)` issues FUSE `getattr(inode, fh = None)` right after a
+  // write. Previously `WriteBehind` only flushed by `fh`, so `getattr(inode, None)`
+  // did not wait for in-flight write-behind RPCs on `inode`, causing remote
+  // `getattr` to observe a stale `0`-byte size and poison `attr_cache`.
+  //
+  // Before the fix, there was no inode-level write-behind barrier.
+  // The fix adds `WriteBehind::flush_inode(ino)` so `getattr`/`lookup`/`read`/
+  // `setattr` drain all in-flight writes for that inode without blocking on other
+  // inodes or swallowing deferred handle errors meant for `flush`/`release`.
+  #[tokio::test]
+  async fn write_behind_flush_inode_drains_matching_inode_only() {
+    let gate = Arc::new(Notify::new());
+    let sink = MockWriteSink::new(Some(Arc::clone(&gate)), None);
+    let wb = WriteBehind::new(Arc::clone(&sink));
+
+    assert!(!wb.flush_inode(42).await);
+
+    wb.write(42, 10, 0, vec![0xaa; 512]).await.unwrap();
+    wb.write(42, 11, 512, vec![0xbb; 512]).await.unwrap();
+    // Unrelated inode with no writes must not report flushed.
+    assert!(!wb.flush_inode(99).await);
+
+    let (flushed, ()) = tokio::join!(wb.flush_inode(42), async {
       tokio::time::sleep(Duration::from_millis(15)).await;
       gate.notify_waiters();
-    };
-    let (res, ()) = tokio::join!(wb_flush, release_gate);
-    res
-  };
-  flush_task.unwrap();
+    });
+    assert!(flushed);
 
-  let recorded = sink.writes.lock().unwrap();
-  assert_eq!(recorded.len(), 4);
-  for i in 0..4u64 {
-    assert_eq!(recorded.get(&(i * 1024)).unwrap(), &vec![i as u8; 1024]);
-  }
-}
+    {
+      let recorded = sink.writes.lock().unwrap();
+      assert_eq!(recorded.get(&0).unwrap(), &vec![0xaa; 512]);
+      assert_eq!(recorded.get(&512).unwrap(), &vec![0xbb; 512]);
+    }
 
-#[tokio::test]
-async fn write_behind_propagates_first_error_on_flush() {
-  const ENOSPC: i32 = 28;
-  let sink = MockWriteSink::new(None, Some((1024, ENOSPC)));
-  let wb = WriteBehind::new(Arc::clone(&sink));
-
-  wb.write(1, 9, 0, vec![1; 1024]).await.unwrap();
-  wb.write(1, 9, 1024, vec![2; 1024]).await.unwrap();
-
-  let err = wb.flush(9).await.unwrap_err();
-  assert_eq!(err, ENOSPC);
-}
-
-// ROOT CAUSE:
-//
-// Path-based `stat(path)` issues FUSE `getattr(inode, fh = None)` right after a
-// write. Previously `WriteBehind` only flushed by `fh`, so `getattr(inode, None)`
-// did not wait for in-flight write-behind RPCs on `inode`, causing remote
-// `getattr` to observe a stale `0`-byte size and poison `attr_cache`.
-//
-// Before the fix, there was no inode-level write-behind barrier.
-// The fix adds `WriteBehind::flush_inode(ino)` so `getattr`/`lookup`/`read`/
-// `setattr` drain all in-flight writes for that inode without blocking on other
-// inodes or swallowing deferred handle errors meant for `flush`/`release`.
-#[tokio::test]
-async fn write_behind_flush_inode_drains_matching_inode_only() {
-  let gate = Arc::new(Notify::new());
-  let sink = MockWriteSink::new(Some(Arc::clone(&gate)), None);
-  let wb = WriteBehind::new(Arc::clone(&sink));
-
-  assert!(!wb.flush_inode(42).await);
-
-  wb.write(42, 10, 0, vec![0xaa; 512]).await.unwrap();
-  wb.write(42, 11, 512, vec![0xbb; 512]).await.unwrap();
-  // Unrelated inode with no writes must not report flushed.
-  assert!(!wb.flush_inode(99).await);
-
-  let (flushed, ()) = tokio::join!(wb.flush_inode(42), async {
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    gate.notify_waiters();
-  });
-  assert!(flushed);
-
-  {
-    let recorded = sink.writes.lock().unwrap();
-    assert_eq!(recorded.get(&0).unwrap(), &vec![0xaa; 512]);
-    assert_eq!(recorded.get(&512).unwrap(), &vec![0xbb; 512]);
+    wb.release(10).await.unwrap();
+    wb.release(11).await.unwrap();
+    assert!(!wb.flush_inode(42).await);
   }
 
-  wb.release(10).await.unwrap();
-  wb.release(11).await.unwrap();
-  assert!(!wb.flush_inode(42).await);
-}
+  #[tokio::test]
+  async fn write_behind_flush_inode_preserves_deferred_error_for_handle_flush() {
+    const ENOSPC: i32 = 28;
+    let sink = MockWriteSink::new(None, Some((0, ENOSPC)));
+    let wb = WriteBehind::new(Arc::clone(&sink));
 
-#[tokio::test]
-async fn write_behind_flush_inode_preserves_deferred_error_for_handle_flush() {
-  const ENOSPC: i32 = 28;
-  let sink = MockWriteSink::new(None, Some((0, ENOSPC)));
-  let wb = WriteBehind::new(Arc::clone(&sink));
+    wb.write(7, 20, 0, vec![1; 512]).await.unwrap();
+    assert!(wb.flush_inode(7).await);
 
-  wb.write(7, 20, 0, vec![1; 512]).await.unwrap();
-  assert!(wb.flush_inode(7).await);
+    let err = wb.flush(20).await.unwrap_err();
+    assert_eq!(err, ENOSPC);
+  }
 
-  let err = wb.flush(20).await.unwrap_err();
-  assert_eq!(err, ENOSPC);
-}
-
-// ---------------------------------------------------------------------------
-// FsRpcClient tests
-// ---------------------------------------------------------------------------
-
+  // ---------------------------------------------------------------------------
+  // FsRpcClient tests
+  // ---------------------------------------------------------------------------
 }

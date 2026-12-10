@@ -702,367 +702,366 @@ mod client_meta_tests {
   use crate::client::rpc::FsRpcClient;
   use crate::wire::errno::ENOENT;
 
-#[tokio::test]
-async fn metadata_cache_singleflight_coalesces_concurrent_lookups_and_getattrs() {
-  let cache = Arc::new(MetadataCache::new(64, 64, false));
-  let lookup_rpcs = Arc::new(AtomicUsize::new(0));
-  let attr_rpcs = Arc::new(AtomicUsize::new(0));
+  #[tokio::test]
+  async fn metadata_cache_singleflight_coalesces_concurrent_lookups_and_getattrs() {
+    let cache = Arc::new(MetadataCache::new(64, 64, false));
+    let lookup_rpcs = Arc::new(AtomicUsize::new(0));
+    let attr_rpcs = Arc::new(AtomicUsize::new(0));
 
-  let mut lookup_tasks = Vec::new();
-  for _ in 0..16 {
-    let cache = Arc::clone(&cache);
-    let rpcs = Arc::clone(&lookup_rpcs);
-    lookup_tasks.push(tokio::spawn(async move {
-      cache
-        .lookup_or_fetch(1, "run-hook.cmd", Duration::from_secs(15), || async move {
-          rpcs.fetch_add(1, Ordering::SeqCst);
-          tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut lookup_tasks = Vec::new();
+    for _ in 0..16 {
+      let cache = Arc::clone(&cache);
+      let rpcs = Arc::clone(&lookup_rpcs);
+      lookup_tasks.push(tokio::spawn(async move {
+        cache
+          .lookup_or_fetch(1, "run-hook.cmd", Duration::from_secs(15), || async move {
+            rpcs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(FsEntry {
+              attr: Some(FsAttr {
+                ino: 42,
+                size: 128,
+                ..Default::default()
+              }),
+              generation: 1,
+            })
+          })
+          .await
+      }));
+    }
+
+    for task in lookup_tasks {
+      let entry = task.await.unwrap().unwrap();
+      assert_eq!(entry.attr.unwrap().ino, 42);
+    }
+    assert_eq!(lookup_rpcs.load(Ordering::SeqCst), 1, "16 concurrent lookups must coalesce to 1 RPC");
+    let stats = cache.stats();
+    assert_eq!(stats.lookup_misses, 1);
+    assert_eq!(stats.lookup_coalesced + stats.lookup_hits, 15);
+
+    // `lookup` already populated `attr` for inode 42; test singleflight on a cold inode 99.
+    let mut attr_tasks = Vec::new();
+    for _ in 0..16 {
+      let cache = Arc::clone(&cache);
+      let rpcs = Arc::clone(&attr_rpcs);
+      attr_tasks.push(tokio::spawn(async move {
+        cache
+          .getattr_or_fetch(99, Duration::from_secs(15), || async move {
+            rpcs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(FsAttr {
+              ino: 99,
+              size: 512,
+              ..Default::default()
+            })
+          })
+          .await
+      }));
+    }
+    for task in attr_tasks {
+      let attr = task.await.unwrap().unwrap();
+      assert_eq!(attr.size, 512);
+    }
+    assert_eq!(attr_rpcs.load(Ordering::SeqCst), 1, "16 concurrent getattrs must coalesce to 1 RPC");
+  }
+
+  #[tokio::test]
+  async fn metadata_cache_leader_cancellation_does_not_hang_waiters() {
+    let cache = Arc::new(MetadataCache::new(64, 64, false));
+    let started = Arc::new(Notify::new());
+
+    let leader_cache = Arc::clone(&cache);
+    let leader_started = Arc::clone(&started);
+    let leader = tokio::spawn(async move {
+      leader_cache
+        .lookup_or_fetch(1, "slow.txt", Duration::from_secs(15), || async move {
+          leader_started.notify_one();
+          tokio::time::sleep(Duration::from_secs(10)).await;
+          Ok(FsEntry::default())
+        })
+        .await
+    });
+
+    started.notified().await;
+
+    let waiter_cache = Arc::clone(&cache);
+    let waiter = tokio::spawn(async move {
+      waiter_cache
+        .lookup_or_fetch(1, "slow.txt", Duration::from_secs(15), || async move {
           Ok(FsEntry {
             attr: Some(FsAttr {
-              ino: 42,
-              size: 128,
+              ino: 77,
               ..Default::default()
             }),
-            generation: 1,
+            generation: 2,
           })
         })
         .await
-    }));
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    leader.abort();
+
+    let entry =
+      tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("waiter must not hang when leader is cancelled").unwrap().unwrap();
+    assert_eq!(entry.attr.unwrap().ino, 77);
   }
 
-  for task in lookup_tasks {
-    let entry = task.await.unwrap().unwrap();
-    assert_eq!(entry.attr.unwrap().ino, 42);
-  }
-  assert_eq!(lookup_rpcs.load(Ordering::SeqCst), 1, "16 concurrent lookups must coalesce to 1 RPC");
-  let stats = cache.stats();
-  assert_eq!(stats.lookup_misses, 1);
-  assert_eq!(stats.lookup_coalesced + stats.lookup_hits, 15);
+  #[tokio::test]
+  async fn metadata_cache_case_insensitivity_and_targeted_invalidation() {
+    let cache = MetadataCache::new(64, 64, true);
+    cache.insert_lookup(
+      1,
+      "Hooks.JSON",
+      FsEntry {
+        attr: Some(FsAttr {
+          ino: 10,
+          ..Default::default()
+        }),
+        generation: 1,
+      },
+    );
+    cache.insert_lookup(
+      1,
+      "keep.txt",
+      FsEntry {
+        attr: Some(FsAttr {
+          ino: 11,
+          ..Default::default()
+        }),
+        generation: 1,
+      },
+    );
 
-  // `lookup` already populated `attr` for inode 42; test singleflight on a cold inode 99.
-  let mut attr_tasks = Vec::new();
-  for _ in 0..16 {
-    let cache = Arc::clone(&cache);
-    let rpcs = Arc::clone(&attr_rpcs);
-    attr_tasks.push(tokio::spawn(async move {
-      cache
-        .getattr_or_fetch(99, Duration::from_secs(15), || async move {
-          rpcs.fetch_add(1, Ordering::SeqCst);
-          tokio::time::sleep(Duration::from_millis(40)).await;
-          Ok(FsAttr {
-            ino: 99,
-            size: 512,
-            ..Default::default()
-          })
-        })
-        .await
-    }));
-  }
-  for task in attr_tasks {
-    let attr = task.await.unwrap().unwrap();
-    assert_eq!(attr.size, 512);
-  }
-  assert_eq!(attr_rpcs.load(Ordering::SeqCst), 1, "16 concurrent getattrs must coalesce to 1 RPC");
-}
-
-#[tokio::test]
-async fn metadata_cache_leader_cancellation_does_not_hang_waiters() {
-  let cache = Arc::new(MetadataCache::new(64, 64, false));
-  let started = Arc::new(Notify::new());
-
-  let leader_cache = Arc::clone(&cache);
-  let leader_started = Arc::clone(&started);
-  let leader = tokio::spawn(async move {
-    leader_cache
-      .lookup_or_fetch(1, "slow.txt", Duration::from_secs(15), || async move {
-        leader_started.notify_one();
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        Ok(FsEntry::default())
-      })
-      .await
-  });
-
-  started.notified().await;
-
-  let waiter_cache = Arc::clone(&cache);
-  let waiter = tokio::spawn(async move {
-    waiter_cache
-      .lookup_or_fetch(1, "slow.txt", Duration::from_secs(15), || async move {
-        Ok(FsEntry {
-          attr: Some(FsAttr {
-            ino: 77,
-            ..Default::default()
-          }),
-          generation: 2,
-        })
-      })
-      .await
-  });
-
-  tokio::time::sleep(Duration::from_millis(20)).await;
-  leader.abort();
-
-  let entry =
-    tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("waiter must not hang when leader is cancelled").unwrap().unwrap();
-  assert_eq!(entry.attr.unwrap().ino, 77);
-}
-
-#[tokio::test]
-async fn metadata_cache_case_insensitivity_and_targeted_invalidation() {
-  let cache = MetadataCache::new(64, 64, true);
-  cache.insert_lookup(
-    1,
-    "Hooks.JSON",
-    FsEntry {
-      attr: Some(FsAttr {
-        ino: 10,
-        ..Default::default()
-      }),
-      generation: 1,
-    },
-  );
-  cache.insert_lookup(
-    1,
-    "keep.txt",
-    FsEntry {
-      attr: Some(FsAttr {
-        ino: 11,
-        ..Default::default()
-      }),
-      generation: 1,
-    },
-  );
-
-  // Mixed-case hit returns cached entry with 0 fetch calls.
-  let fetched = AtomicUsize::new(0);
-  let entry = cache
-    .lookup_or_fetch(1, "hooks.json", Duration::from_secs(15), || async {
-      fetched.fetch_add(1, Ordering::SeqCst);
-      Err(ENOENT)
-    })
-    .await
-    .unwrap();
-  assert_eq!(entry.attr.unwrap().ino, 10);
-  assert_eq!(fetched.load(Ordering::SeqCst), 0);
-
-  // Targeted invalidation evicts only `Hooks.JSON` (regardless of casing) and keeps `keep.txt`.
-  cache.invalidate_entry(1, "hooks.json");
-  assert!(cache.attr(10, Duration::from_secs(15)).is_none());
-  assert!(cache.attr(11, Duration::from_secs(15)).is_some());
-}
-
-// End-to-end regression & RPC-reduction measurement for the PreToolUse deep
-// plugin path stat storm: simulates a 9-level `$CLAUDE_PLUGIN_ROOT` mounted
-// separately from the workspace over a high-RTT `FsRpcClient` link.
-#[tokio::test]
-async fn deep_plugin_path_survives_workspace_exec_without_wan_rpc_storm() {
-  let tmp = tempfile::tempdir().expect("tempdir");
-  let log = tmp.path().join("fs-epoch");
-  init_exec_epoch_at(&log);
-
-  let workspace_cursor = ExecEpochCursor::new(&log, "local", "/Users/dev/project", true);
-  let plugin_cursor = ExecEpochCursor::new(&log, "local", "/Users/dev/.config/boxide-remote-agent/claude", true);
-  let plugin_cache = MetadataCache::new(256, 256, true);
-
-  let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(32);
-  let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(32);
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
-
-  // Mock remote executor serving a 9-level plugin path with simulated 10ms WAN RTT.
-  let rpc_count = Arc::new(AtomicUsize::new(0));
-  let server_rpcs = Arc::clone(&rpc_count);
-  let server = tokio::spawn(async move {
-    while let Some(req) = req_rx.recv().await {
-      server_rpcs.fetch_add(1, Ordering::SeqCst);
-      tokio::time::sleep(Duration::from_millis(10)).await;
-      let resp = match req.body {
-        Some(fs_request::Body::Lookup(l)) => FsResponse {
-          id: req.id,
-          body: Some(fs_response::Body::Entry(FsEntry {
-            attr: Some(FsAttr {
-              ino: l.parent + 1,
-              ..Default::default()
-            }),
-            generation: 1,
-          })),
-        },
-        _ => FsResponse {
-          id: req.id,
-          body: Some(fs_response::Body::Error(FsError {
-            errno: 38, // ENOSYS
-            message: "unexpected".into(),
-          })),
-        },
-      };
-      if resp_tx.send(Ok(resp)).await.is_err() {
-        break;
-      }
-    }
-  });
-
-  let components = [
-    "plugins",
-    "cache",
-    "ryugi-dev",
-    "adeck",
-    "1.117.1",
-    "hooks",
-    "run-hook.cmd",
-    "sub",
-    "leaf",
-  ];
-  let ttl = Duration::from_secs(15);
-
-  // Cold traversal of all 9 levels: 9 WAN RPCs.
-  let mut parent = 1u64;
-  for name in components {
-    let entry = plugin_cache
-      .lookup_or_fetch(parent, name, ttl, || {
-        let client = Arc::clone(&client);
-        async move { client.lookup(parent, name.to_string()).await }
+    // Mixed-case hit returns cached entry with 0 fetch calls.
+    let fetched = AtomicUsize::new(0);
+    let entry = cache
+      .lookup_or_fetch(1, "hooks.json", Duration::from_secs(15), || async {
+        fetched.fetch_add(1, Ordering::SeqCst);
+        Err(ENOENT)
       })
       .await
       .unwrap();
-    parent = entry.attr.unwrap().ino;
-  }
-  assert_eq!(rpc_count.load(Ordering::SeqCst), 9);
+    assert_eq!(entry.attr.unwrap().ino, 10);
+    assert_eq!(fetched.load(Ordering::SeqCst), 0);
 
-  // Simulate 10 consecutive workspace commands/hooks (e.g., git + agent-event).
-  // Under the old global `bump_exec_epoch()`, each iteration would clear the
-  // plugin cache and force 90 extra WAN RPCs. With mount-scoped invalidation +
-  // `MetadataCache`, the plugin mount sends 0 extra RPCs while the workspace
-  // mount still invalidates immediately.
-  let warm_start = std::time::Instant::now();
-  for _ in 0..10 {
-    record_exec_epoch_at(&log, "local", "/Users/dev/project");
-    assert!(workspace_cursor.poll_should_invalidate());
-    if plugin_cursor.poll_should_invalidate() {
-      plugin_cache.clear();
-    }
-    let mut p = 1u64;
+    // Targeted invalidation evicts only `Hooks.JSON` (regardless of casing) and keeps `keep.txt`.
+    cache.invalidate_entry(1, "hooks.json");
+    assert!(cache.attr(10, Duration::from_secs(15)).is_none());
+    assert!(cache.attr(11, Duration::from_secs(15)).is_some());
+  }
+
+  // End-to-end regression & RPC-reduction measurement for the PreToolUse deep
+  // plugin path stat storm: simulates a 9-level `$CLAUDE_PLUGIN_ROOT` mounted
+  // separately from the workspace over a high-RTT `FsRpcClient` link.
+  #[tokio::test]
+  async fn deep_plugin_path_survives_workspace_exec_without_wan_rpc_storm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log = tmp.path().join("fs-epoch");
+    init_exec_epoch_at(&log);
+
+    let workspace_cursor = ExecEpochCursor::new(&log, "local", "/Users/dev/project", true);
+    let plugin_cursor = ExecEpochCursor::new(&log, "local", "/Users/dev/.config/boxide-remote-agent/claude", true);
+    let plugin_cache = MetadataCache::new(256, 256, true);
+
+    let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(32);
+    let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(32);
+    let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
+
+    // Mock remote executor serving a 9-level plugin path with simulated 10ms WAN RTT.
+    let rpc_count = Arc::new(AtomicUsize::new(0));
+    let server_rpcs = Arc::clone(&rpc_count);
+    let server = tokio::spawn(async move {
+      while let Some(req) = req_rx.recv().await {
+        server_rpcs.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let resp = match req.body {
+          Some(fs_request::Body::Lookup(l)) => FsResponse {
+            id: req.id,
+            body: Some(fs_response::Body::Entry(FsEntry {
+              attr: Some(FsAttr {
+                ino: l.parent + 1,
+                ..Default::default()
+              }),
+              generation: 1,
+            })),
+          },
+          _ => FsResponse {
+            id: req.id,
+            body: Some(fs_response::Body::Error(FsError {
+              errno: 38, // ENOSYS
+              message: "unexpected".into(),
+            })),
+          },
+        };
+        if resp_tx.send(Ok(resp)).await.is_err() {
+          break;
+        }
+      }
+    });
+
+    let components = [
+      "plugins",
+      "cache",
+      "ryugi-dev",
+      "adeck",
+      "1.117.1",
+      "hooks",
+      "run-hook.cmd",
+      "sub",
+      "leaf",
+    ];
+    let ttl = Duration::from_secs(15);
+
+    // Cold traversal of all 9 levels: 9 WAN RPCs.
+    let mut parent = 1u64;
     for name in components {
       let entry = plugin_cache
-        .lookup_or_fetch(p, name, ttl, || {
+        .lookup_or_fetch(parent, name, ttl, || {
           let client = Arc::clone(&client);
-          async move { client.lookup(p, name.to_string()).await }
+          async move { client.lookup(parent, name.to_string()).await }
         })
         .await
         .unwrap();
-      p = entry.attr.unwrap().ino;
+      parent = entry.attr.unwrap().ino;
     }
+    assert_eq!(rpc_count.load(Ordering::SeqCst), 9);
+
+    // Simulate 10 consecutive workspace commands/hooks (e.g., git + agent-event).
+    // Under the old global `bump_exec_epoch()`, each iteration would clear the
+    // plugin cache and force 90 extra WAN RPCs. With mount-scoped invalidation +
+    // `MetadataCache`, the plugin mount sends 0 extra RPCs while the workspace
+    // mount still invalidates immediately.
+    let warm_start = std::time::Instant::now();
+    for _ in 0..10 {
+      record_exec_epoch_at(&log, "local", "/Users/dev/project");
+      assert!(workspace_cursor.poll_should_invalidate());
+      if plugin_cursor.poll_should_invalidate() {
+        plugin_cache.clear();
+      }
+      let mut p = 1u64;
+      for name in components {
+        let entry = plugin_cache
+          .lookup_or_fetch(p, name, ttl, || {
+            let client = Arc::clone(&client);
+            async move { client.lookup(p, name.to_string()).await }
+          })
+          .await
+          .unwrap();
+        p = entry.attr.unwrap().ino;
+      }
+    }
+    let warm_elapsed = warm_start.elapsed();
+
+    assert_eq!(rpc_count.load(Ordering::SeqCst), 9, "warm plugin traversals must issue 0 extra WAN RPCs");
+    assert_eq!(plugin_cache.stats().lookup_hits, 90);
+    // 90 uncached RPCs at 10ms each would take >= 900ms; warm cache hits must
+    // stay well under 500ms even with Windows NTFS file-append overhead.
+    assert!(warm_elapsed < Duration::from_millis(500), "10 warm 9-level traversals took {warm_elapsed:?}");
+
+    drop(client);
+    let _ = server.await;
   }
-  let warm_elapsed = warm_start.elapsed();
 
-  assert_eq!(rpc_count.load(Ordering::SeqCst), 9, "warm plugin traversals must issue 0 extra WAN RPCs");
-  assert_eq!(plugin_cache.stats().lookup_hits, 90);
-  // 90 uncached RPCs at 10ms each would take >= 900ms; warm cache hits must
-  // stay well under 500ms even with Windows NTFS file-append overhead.
-  assert!(warm_elapsed < Duration::from_millis(500), "10 warm 9-level traversals took {warm_elapsed:?}");
+  #[tokio::test]
+  async fn bidirectional_fs_event_batch_invalidates_only_changed_file_and_fences_stale_rpcs() {
+    let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(16);
+    let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(16);
+    let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
+    let cache = Arc::new(MetadataCache::new(64, 64, false));
 
-  drop(client);
-  let _ = server.await;
-}
-
-#[tokio::test]
-async fn bidirectional_fs_event_batch_invalidates_only_changed_file_and_fences_stale_rpcs() {
-  let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(16);
-  let (resp_tx, resp_rx) = mpsc::channel::<crate::Result<FsResponse>>(16);
-  let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
-  let cache = Arc::new(MetadataCache::new(64, 64, false));
-
-  let ttl = Duration::from_secs(300);
-  cache.insert_lookup(
-    1,
-    "run-hook.cmd",
-    FsEntry {
-      attr: Some(FsAttr {
-        ino: 10,
-        size: 100,
-        ..Default::default()
-      }),
-      generation: 1,
-    },
-  );
-  cache.insert_lookup(
-    1,
-    "main.rs",
-    FsEntry {
-      attr: Some(FsAttr {
-        ino: 20,
-        size: 200,
-        ..Default::default()
-      }),
-      generation: 1,
-    },
-  );
-
-  // Push a targeted Write event for `main.rs` (ino 20) over the bidirectional stream (id = 0).
-  resp_tx
-    .send(Ok(FsResponse {
-      id: 0,
-      body: Some(fs_response::Body::FsEvents(FsEventBatch {
-        seq: 1,
-        events: vec![FsEvent {
-          kind: FsEventKind::Write as i32,
-          path: "main.rs".into(),
-          old_path: Vec::new(),
-          ino: 20,
-          parent_ino: 1,
-          name: "main.rs".into(),
-        }],
-      })),
-    }))
-    .await
-    .unwrap();
-
-  let batch = tokio::time::timeout(Duration::from_secs(2), client.recv_events()).await.expect("received FsEventBatch").unwrap();
-  assert_eq!(batch.seq, 1);
-  assert_eq!(client.watch_seq(), 1);
-
-  let overflow = cache.apply_event_batch(&batch);
-  assert!(!overflow);
-  assert!(cache.attr(20, ttl).is_none(), "modified file must be invalidated");
-  assert!(cache.attr(10, ttl).is_some(), "unrelated plugin file must remain hot");
-
-  // Sequence fencing: an in-flight getattr that started BEFORE an FsEventBatch
-  // arrives must NOT populate the cache with stale attributes when it finishes.
-  let cache_for_task = Arc::clone(&cache);
-  let started = Arc::new(Notify::new());
-  let started_tx = Arc::clone(&started);
-  let inflight = tokio::spawn(async move {
-    cache_for_task
-      .getattr_or_fetch(50, ttl, || async move {
-        started_tx.notify_one();
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        Ok(FsAttr {
-          ino: 50,
-          size: 111,
+    let ttl = Duration::from_secs(300);
+    cache.insert_lookup(
+      1,
+      "run-hook.cmd",
+      FsEntry {
+        attr: Some(FsAttr {
+          ino: 10,
+          size: 100,
           ..Default::default()
-        })
-      })
+        }),
+        generation: 1,
+      },
+    );
+    cache.insert_lookup(
+      1,
+      "main.rs",
+      FsEntry {
+        attr: Some(FsAttr {
+          ino: 20,
+          size: 200,
+          ..Default::default()
+        }),
+        generation: 1,
+      },
+    );
+
+    // Push a targeted Write event for `main.rs` (ino 20) over the bidirectional stream (id = 0).
+    resp_tx
+      .send(Ok(FsResponse {
+        id: 0,
+        body: Some(fs_response::Body::FsEvents(FsEventBatch {
+          seq: 1,
+          events: vec![FsEvent {
+            kind: FsEventKind::Write as i32,
+            path: "main.rs".into(),
+            old_path: Vec::new(),
+            ino: 20,
+            parent_ino: 1,
+            name: "main.rs".into(),
+          }],
+        })),
+      }))
       .await
-  });
+      .unwrap();
 
-  started.notified().await;
-  cache.apply_event_batch(&FsEventBatch {
-    seq: 2,
-    events: vec![FsEvent {
-      kind: FsEventKind::Write as i32,
-      path: "fenced.rs".into(),
-      old_path: Vec::new(),
-      ino: 50,
-      parent_ino: 1,
-      name: "fenced.rs".into(),
-    }],
-  });
+    let batch = tokio::time::timeout(Duration::from_secs(2), client.recv_events()).await.expect("received FsEventBatch").unwrap();
+    assert_eq!(batch.seq, 1);
+    assert_eq!(client.watch_seq(), 1);
 
-  let returned = inflight.await.unwrap().unwrap();
-  assert_eq!(returned.size, 111);
-  assert!(cache.attr(50, ttl).is_none(), "stale in-flight RPC must not be cached after a concurrent FsEventBatch fence");
+    let overflow = cache.apply_event_batch(&batch);
+    assert!(!overflow);
+    assert!(cache.attr(20, ttl).is_none(), "modified file must be invalidated");
+    assert!(cache.attr(10, ttl).is_some(), "unrelated plugin file must remain hot");
 
-  // Drain unused req_rx cleanly.
-  drop(client);
-  let _ = req_rx.try_recv();
-}
+    // Sequence fencing: an in-flight getattr that started BEFORE an FsEventBatch
+    // arrives must NOT populate the cache with stale attributes when it finishes.
+    let cache_for_task = Arc::clone(&cache);
+    let started = Arc::new(Notify::new());
+    let started_tx = Arc::clone(&started);
+    let inflight = tokio::spawn(async move {
+      cache_for_task
+        .getattr_or_fetch(50, ttl, || async move {
+          started_tx.notify_one();
+          tokio::time::sleep(Duration::from_millis(60)).await;
+          Ok(FsAttr {
+            ino: 50,
+            size: 111,
+            ..Default::default()
+          })
+        })
+        .await
+    });
 
+    started.notified().await;
+    cache.apply_event_batch(&FsEventBatch {
+      seq: 2,
+      events: vec![FsEvent {
+        kind: FsEventKind::Write as i32,
+        path: "fenced.rs".into(),
+        old_path: Vec::new(),
+        ino: 50,
+        parent_ino: 1,
+        name: "fenced.rs".into(),
+      }],
+    });
+
+    let returned = inflight.await.unwrap().unwrap();
+    assert_eq!(returned.size, 111);
+    assert!(cache.attr(50, ttl).is_none(), "stale in-flight RPC must not be cached after a concurrent FsEventBatch fence");
+
+    // Drain unused req_rx cleanly.
+    drop(client);
+    let _ = req_rx.try_recv();
+  }
 }

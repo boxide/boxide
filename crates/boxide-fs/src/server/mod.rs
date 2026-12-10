@@ -268,7 +268,10 @@ mod whitebox_tests {
   use crate::wire::linux_flags;
 
   fn req(body: v1::fs_request::Body) -> v1::FsRequest {
-    v1::FsRequest { id: 1, body: Some(body) }
+    v1::FsRequest {
+      id: 1,
+      body: Some(body),
+    }
   }
 
   #[tokio::test]
@@ -394,7 +397,8 @@ mod whitebox_tests {
     let Some(v1::fs_response::Body::PrefetchTree(reply)) = pf_resp.body else {
       panic!("expected PrefetchTreeReply, got {:?}", pf_resp.body);
     };
-    let names: Vec<String> = reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned())).collect();
+    let names: Vec<String> =
+      reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned())).collect();
     assert!(!names.iter().any(|n| n == "secret.txt"), "excluded sub/secret.txt leaked via PrefetchTree(sub_ino): {names:?}");
     assert!(names.iter().any(|n| n == "visible.txt"));
     let (vis_ino, _, _) = fs.resolve_watch_inodes("sub/visible.txt");

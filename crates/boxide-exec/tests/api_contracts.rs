@@ -42,7 +42,14 @@ fn spec_and_capacity_builders_populate_expected_fields() {
 
   assert_eq!(spec.argv, vec!["sh", "-c", "echo hi"]);
   assert_eq!(spec.cwd, "/tmp");
-  assert_eq!(spec.env, vec![("A".into(), "1".into()), ("B".into(), "2".into()), ("C".into(), "3".into())]);
+  assert_eq!(
+    spec.env,
+    vec![
+      ("A".into(), "1".into()),
+      ("B".into(), "2".into()),
+      ("C".into(), "3".into())
+    ]
+  );
   assert!(spec.clear_env);
   assert_eq!(spec.tty, Some((24, 80)));
   assert!(spec.no_stdin);

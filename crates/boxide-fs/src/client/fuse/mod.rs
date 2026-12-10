@@ -32,8 +32,8 @@ use tokio::sync::Notify;
 
 use self::attr::{CreateReply, DirItem, EntryReply, LockInfo, OpenReply, StatFsInfo, time_or_now_to_unix, to_fuser_errno};
 use self::bridge::{posix_lock_type_to_proto, proto_lock_type_to_posix};
-use self::prefetch::spawn_metadata_prefetch;
 use self::hybrid_tmp::{HybridTmpOverlay, LocalAttr, RenameOutcome};
+use self::prefetch::spawn_metadata_prefetch;
 use crate::client::MountOptions;
 use crate::client::cache::dir::{DirCache, PrefetchGate};
 use crate::client::cache::inode_ledger::InodeLedger;
@@ -92,16 +92,9 @@ impl BoxideFs {
       ExecEpochCursor::with_source(EXEC_EPOCH_PATH, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
     let prefetcher = Arc::new(Prefetcher::with_max_request_size(Arc::clone(&client), config.cache.max_io_bytes as usize));
     let write_behind = WriteBehind::new(Arc::clone(&client));
-    let neg_cache = Arc::new(NegativeCache::with_case_sensitivity(
-      DEFAULT_CAPACITY,
-      config.cache.negative_ttl,
-      config.case_insensitive,
-    ));
+    let neg_cache = Arc::new(NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.cache.negative_ttl, config.case_insensitive));
     let meta_cache = Arc::new(MetadataCache::new(DEFAULT_LOOKUP_CAPACITY, DEFAULT_ATTR_CAPACITY, config.case_insensitive));
-    let hybrid_tmp = config
-      .hybrid_tmp
-      .as_ref()
-      .map(|backing_dir| HybridTmpOverlay::new(backing_dir.clone(), config.uid, config.gid));
+    let hybrid_tmp = config.hybrid_tmp.as_ref().map(|backing_dir| HybridTmpOverlay::new(backing_dir.clone(), config.uid, config.gid));
     Self {
       client,
       config,
@@ -432,7 +425,10 @@ impl BoxideFs {
       self.meta_cache.insert_attr(attr);
       attr
     } else {
-      self.meta_cache.getattr_or_fetch(inode, self.config.cache.attr_ttl, || async move { self.client.getattr(inode, remote_fh).await }).await?
+      self
+        .meta_cache
+        .getattr_or_fetch(inode, self.config.cache.attr_ttl, || async move { self.client.getattr(inode, remote_fh).await })
+        .await?
     };
     Ok((self.config.cache.attr_ttl, self.to_file_attr(&attr)))
   }
@@ -562,7 +558,8 @@ impl BoxideFs {
       && !self.file_root
       && offset == 0
       && data.len() <= SMALL_FILE_CACHE_MAX_BYTES
-      && (data.len() < size as usize || self.meta_cache.attr(inode, self.config.cache.attr_ttl).is_some_and(|a| a.size as usize == data.len()))
+      && (data.len() < size as usize
+        || self.meta_cache.attr(inode, self.config.cache.attr_ttl).is_some_and(|a| a.size as usize == data.len()))
       && !flushed
       && !self.write_behind.has_written(fh).await
     {

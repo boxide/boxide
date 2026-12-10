@@ -14,7 +14,12 @@ use common::read_until;
 #[tokio::test]
 async fn a_terminal_process_sees_a_terminal_and_its_signal_death() {
   let host = Host::default();
-  let terminal = Spec::new(["sh", "-c", "test -t 0 && test -t 1 && echo tty; kill -INT $$"]).tty(24, 80);
+  let terminal = Spec::new([
+    "sh",
+    "-c",
+    "test -t 0 && test -t 1 && echo tty; kill -INT $$",
+  ])
+  .tty(24, 80);
   let proc = host.spawn(terminal).unwrap();
 
   let (stdout, _, exit) = collect(&proc).await;
@@ -52,9 +57,7 @@ async fn end_of_input_reaches_a_raw_mode_program_as_nothing() {
   }
 
   proc.send(Input::Eof);
-  let after = tokio::time::timeout(Duration::from_millis(700), read_until(&mut owner.live, "read"))
-    .await
-    .unwrap_or_default();
+  let after = tokio::time::timeout(Duration::from_millis(700), read_until(&mut owner.live, "read")).await.unwrap_or_default();
   proc.send(Input::Signal("SIGKILL".into()));
 
   assert!(!after.contains("04"), "the program read a Ctrl-D: {after:?}");
@@ -68,10 +71,8 @@ async fn end_of_input_ends_a_line_reading_program_on_a_terminal() {
   let proc = host.spawn(cat).unwrap();
 
   proc.send(Input::Eof);
-  let exit = tokio::time::timeout(Duration::from_secs(10), proc.wait())
-    .await
-    .expect("cat did not see the end of input")
-    .expect("wait succeeds");
+  let exit =
+    tokio::time::timeout(Duration::from_secs(10), proc.wait()).await.expect("cat did not see the end of input").expect("wait succeeds");
 
   assert_eq!(exit.code, Some(0));
 }
@@ -144,14 +145,8 @@ async fn windows_conpty_runs_and_exits() {
   let host = Host::new(Duration::from_secs(60));
   let tty = Spec::new(["cmd", "/C", "echo pty-ok"]).tty(24, 80);
   let proc = host.spawn(tty).unwrap();
-  let (out, _err, exit) = tokio::time::timeout(Duration::from_secs(10), collect(&proc))
-    .await
-    .expect("ConPTY process must exit cleanly");
-  assert!(
-    String::from_utf8_lossy(&out).contains("pty-ok"),
-    "pty out: {:?}",
-    String::from_utf8_lossy(&out)
-  );
+  let (out, _err, exit) = tokio::time::timeout(Duration::from_secs(10), collect(&proc)).await.expect("ConPTY process must exit cleanly");
+  assert!(String::from_utf8_lossy(&out).contains("pty-ok"), "pty out: {:?}", String::from_utf8_lossy(&out));
   assert_eq!(exit.code, Some(0));
   host.shutdown().await;
 }

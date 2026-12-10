@@ -523,7 +523,6 @@ async fn forget_refcounting_evicts_at_zero() {
   ));
 }
 
-
 #[tokio::test]
 async fn serve_mounts_and_handles_concurrent_requests() {
   let tmp = tempfile::tempdir().unwrap();
@@ -539,9 +538,7 @@ async fn serve_mounts_and_handles_concurrent_requests() {
   };
 
   let server = tokio::spawn(async move {
-    HostFs::serve(mount_req, server_transport, |mount| HostFsBuilder::from_mount(mount)?.build())
-      .await
-      .expect("serve exited cleanly");
+    HostFs::serve(mount_req, server_transport, |mount| HostFsBuilder::from_mount(mount)?.build()).await.expect("serve exited cleanly");
   });
 
   let (mounted, client) = FsClient::connect(client_transport).await.unwrap();
@@ -565,4 +562,3 @@ async fn serve_mounts_and_handles_concurrent_requests() {
   drop(client);
   server.await.unwrap();
 }
-

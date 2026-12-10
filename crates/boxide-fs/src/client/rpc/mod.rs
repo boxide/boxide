@@ -83,9 +83,8 @@ impl FsClient {
     T: FsTransport<FsRequest, FsResponse>,
   {
     let (tx, rx) = transport.into_parts();
-    let (mounted, rx) = Self::read_mounted(rx)
-      .await
-      .map_err(|errno| crate::Error::backend(errno, format!("FsMount failed with errno {errno}")))?;
+    let (mounted, rx) =
+      Self::read_mounted(rx).await.map_err(|errno| crate::Error::backend(errno, format!("FsMount failed with errno {errno}")))?;
     Ok((mounted, Self::build(tx, Box::pin(rx), None)))
   }
 

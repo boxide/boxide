@@ -6,7 +6,10 @@ use boxide_fs::server::HostFs;
 use boxide_proto::rbep::v1;
 
 pub fn req(body: v1::fs_request::Body) -> v1::FsRequest {
-  v1::FsRequest { id: 1, body: Some(body) }
+  v1::FsRequest {
+    id: 1,
+    body: Some(body),
+  }
 }
 
 pub async fn call(fs: &HostFs, body: v1::fs_request::Body) -> v1::fs_response::Body {

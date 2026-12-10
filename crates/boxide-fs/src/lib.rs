@@ -85,9 +85,9 @@
 
 mod capabilities;
 mod case_sensitivity;
-mod root_policy;
 mod error;
 mod lock_table;
+mod root_policy;
 mod service;
 mod sync;
 mod transport;
@@ -98,7 +98,7 @@ pub mod wire;
 
 pub use capabilities::{FsCapabilities, rbep_cap};
 pub use case_sensitivity::probe_case_sensitivity;
-pub use root_policy::{RootPolicy, RootPolicyError};
 pub use error::{Error, ErrorKind, HostFsError, Result};
+pub use root_policy::{RootPolicy, RootPolicyError};
 pub use service::{FsBackend, FsBackendExt, FsLayer};
 pub use transport::{ChannelStream, ChannelTransport, ClientTransport, FsTransport, MappedStream, ServerTransport, StreamTransport};

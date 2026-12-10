@@ -14,11 +14,7 @@ pub(crate) const OWN_FRAME_BYTES: usize = 16 << 20;
 /// Creates a length-delimited codec for the RBEP v1 byte-stream binding
 /// (big-endian `u32` length prefix).
 pub(crate) fn new_frame_codec(max_frame_bytes: usize) -> LengthDelimitedCodec {
-  LengthDelimitedCodec::builder()
-    .big_endian()
-    .length_field_type::<u32>()
-    .max_frame_length(max_frame_bytes.max(MIN_FRAME_BYTES))
-    .new_codec()
+  LengthDelimitedCodec::builder().big_endian().length_field_type::<u32>().max_frame_length(max_frame_bytes.max(MIN_FRAME_BYTES)).new_codec()
 }
 
 /// Appends a length-prefixed `Frame` (big-endian `u32` length + protobuf payload)

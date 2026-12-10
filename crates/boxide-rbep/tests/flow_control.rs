@@ -84,10 +84,7 @@ async fn flow_control_credit_blocks_send_and_returns_credit_on_recv() {
   let received = stream.receiver.recv().await.expect("recv").expect("server output");
   assert_eq!(credited(&received), 512);
 
-  tokio::time::timeout(Duration::from_secs(5), server_task)
-    .await
-    .expect("server task completes")
-    .expect("join");
+  tokio::time::timeout(Duration::from_secs(5), server_task).await.expect("server task completes").expect("join");
 }
 
 #[tokio::test]
@@ -105,10 +102,7 @@ async fn credit_overflow_ends_session_without_panicking() {
     .await
     .expect("session should end on credit overflow")
     .expect_err("credit overflow must surface as protocol error");
-  assert!(
-    matches!(err, SessionError::Protocol(ref msg) if msg.contains("credit overflow")),
-    "unexpected error: {err:?}"
-  );
+  assert!(matches!(err, SessionError::Protocol(ref msg) if msg.contains("credit overflow")), "unexpected error: {err:?}");
   server_task.await.expect("server task join");
 
   // 2. Stream-level credit overflow.
@@ -126,10 +120,7 @@ async fn credit_overflow_ends_session_without_panicking() {
     .await
     .expect("session should end on stream credit overflow")
     .expect_err("stream credit overflow must surface as protocol error");
-  assert!(
-    matches!(err, SessionError::Protocol(ref msg) if msg.contains("credit overflow")),
-    "unexpected error: {err:?}"
-  );
+  assert!(matches!(err, SessionError::Protocol(ref msg) if msg.contains("credit overflow")), "unexpected error: {err:?}");
   server_task.await.expect("server task join");
 }
 
@@ -158,10 +149,7 @@ async fn oversized_frame_rejected_upfront_without_deadlock() {
   .expect_err("oversized send must fail");
   assert!(matches!(err, SessionError::Protocol(_)), "expected Protocol error, got {err:?}");
 
-  tokio::time::timeout(Duration::from_secs(5), server_task)
-    .await
-    .expect("server task completes")
-    .expect("join");
+  tokio::time::timeout(Duration::from_secs(5), server_task).await.expect("server task completes").expect("join");
 }
 
 #[tokio::test]
@@ -205,10 +193,7 @@ async fn stream_close_wakes_blocked_send() {
   tokio::time::sleep(Duration::from_millis(30)).await;
   stream.sender.close(rbep::StatusCode::Cancelled, "cancelled");
 
-  let res = tokio::time::timeout(Duration::from_secs(2), blocked)
-    .await
-    .expect("blocked send should wake up on stream close")
-    .expect("join");
+  let res = tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("blocked send should wake up on stream close").expect("join");
   assert!(matches!(res, Err(SessionError::Ended(_))), "expected Ended error, got {res:?}");
   let _server = server_task.await.expect("server task join");
   assert!(!session.is_ended(), "closing one stream must not end the session");

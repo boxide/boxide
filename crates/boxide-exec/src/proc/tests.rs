@@ -15,11 +15,7 @@ fn exit(code: Option<i32>, signal: &str) -> Exit {
 }
 
 fn terminal(rows: u16, cols: u16) -> vt100::Parser {
-  vt100::Parser::new(
-    std::num::NonZeroU16::new(rows).unwrap(),
-    std::num::NonZeroU16::new(cols).unwrap(),
-    0,
-  )
+  vt100::Parser::new(std::num::NonZeroU16::new(rows).unwrap(), std::num::NonZeroU16::new(cols).unwrap(), 0)
 }
 
 fn terminal_proc(rows: u16, cols: u16) -> (Arc<Proc>, Ends) {

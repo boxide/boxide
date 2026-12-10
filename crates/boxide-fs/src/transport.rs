@@ -47,10 +47,7 @@ impl<Out, In> ChannelTransport<Out, In> {
   pub fn pair(buffer: usize) -> (ChannelTransport<Out, In>, ChannelTransport<In, Out>) {
     let (out_tx, out_rx) = mpsc::channel(buffer);
     let (in_tx, in_rx) = mpsc::channel(buffer);
-    (
-      ChannelTransport::new(out_tx, in_rx),
-      ChannelTransport::new(in_tx, out_rx),
-    )
+    (ChannelTransport::new(out_tx, in_rx), ChannelTransport::new(in_tx, out_rx))
   }
 }
 
@@ -98,9 +95,7 @@ where
   type Item = crate::Result<In>;
 
   fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    Pin::new(&mut self.0)
-      .poll_next(cx)
-      .map(|opt| opt.map(|res| res.map_err(|err| crate::Error::Protocol(err.to_string()))))
+    Pin::new(&mut self.0).poll_next(cx).map(|opt| opt.map(|res| res.map_err(|err| crate::Error::Protocol(err.to_string()))))
   }
 }
 

@@ -12,11 +12,7 @@ pub const MIN_FRAME_BYTES: usize = 1 << 20;
 pub const OWN_FRAME_BYTES: usize = 16 << 20;
 
 pub fn frame_codec(max_frame_bytes: usize) -> LengthDelimitedCodec {
-  LengthDelimitedCodec::builder()
-    .big_endian()
-    .length_field_type::<u32>()
-    .max_frame_length(max_frame_bytes.max(MIN_FRAME_BYTES))
-    .new_codec()
+  LengthDelimitedCodec::builder().big_endian().length_field_type::<u32>().max_frame_length(max_frame_bytes.max(MIN_FRAME_BYTES)).new_codec()
 }
 
 pub fn encode_frame(frame: &Frame, buffer: &mut Vec<u8>) {

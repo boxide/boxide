@@ -68,12 +68,7 @@ impl PathPolicyBuilder {
     let roots = self.mount_root.as_deref().map(resolve_policy_roots).unwrap_or_default();
     let home = home_dir();
     let normalize_rules = |rules: Vec<String>| -> Vec<String> {
-      rules
-        .into_iter()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .map(|r| expand_rule(&r, &home))
-        .collect()
+      rules.into_iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).map(|r| expand_rule(&r, &home)).collect()
     };
     let exclude_raw = normalize_rules(self.exclude);
     let read_only_raw = normalize_rules(self.read_only);
