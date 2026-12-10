@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.9](https://github.com/boxide/boxide/compare/v0.1.8...v0.1.9) (2026-12-10)
+
+
+### Features
+
+* **remote-fs:** wire NativeHostFs and fs.watch streaming into ExecutorServer ([#33](https://github.com/boxide/boxide/issues/33)) ([6bfd30c](https://github.com/boxide/boxide/commit/6bfd30c9d835f1eeb5235e7fa6c64c578ca82b62))
+
 ## [0.1.8](https://github.com/boxide/boxide/compare/v0.1.7...v0.1.8) (2026-12-10)
 
 
