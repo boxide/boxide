@@ -1,12 +1,11 @@
-# Automated releases via two symmetric, immutable-tag paths:
-#   1. `push` to `main`: `release-please` opens/updates the Release PR bumping
-#      `Cargo.toml`, `package.json`, `js/packages/*/package.json`, and
-#      `CHANGELOG.md`; merging it cuts `vX.Y.Z`, publishes the GitHub Release,
-#      and invokes `release-packages.yml` + `release-crates.yml`.
+# Unified release orchestrator (Draft -> Publish -> Finalize):
+#   1. `push` to `main`: `release-please` opens/updates the Release PR; merging
+#      it creates a Draft GitHub Release and pushes the immutable `vX.Y.Z` tag.
 #   2. `push` of a `v*` tag (e.g. local `pnpm exec bumpp` + `git push --follow-tags`,
-#      including prereleases like `v0.2.0-alpha.1`): ensures a GitHub Release
-#      exists (marked `--prerelease` when `-` is present), while
-#      `release-packages.yml` and `release-crates.yml` trigger directly on the tag.
+#      including prereleases like `v0.2.0-alpha.1`): enters directly at `version`.
+#   3. `publish-npm` and `publish-crates` run via `workflow_call` on the
+#      immutable tag.
+#   4. `finalize` publishes the GitHub Release only after all publish jobs succeed.
 #
 # NOTICE(github-actions-pr): Configure `vars.RELEASE_PLEASE_APP_ID` and
 # `secrets.RELEASE_PLEASE_APP_PRIVATE_KEY` (falling back to `GITHUB_TOKEN`) so
@@ -25,74 +24,131 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
+  contents: read
 
 jobs:
-  release-please:
-    name: release-please
-    if: github.ref == 'refs/heads/main'
+  version:
+    name: Resolve release tag
     runs-on: ubuntu-24.04
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Generate GitHub App token
         id: app-token
-        if: ${{ vars.RELEASE_PLEASE_APP_ID != '' }}
+        if: ${{ github.ref == 'refs/heads/main' && vars.RELEASE_PLEASE_APP_ID != '' }}
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ vars.RELEASE_PLEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
 
-      - id: release
+      - name: Run release-please
+        id: release-please
+        if: ${{ github.ref == 'refs/heads/main' }}
         uses: googleapis/release-please-action@v4
         with:
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
 
-  tag-release:
-    name: Ensure GitHub Release for pushed tag
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Create GitHub Release if missing
+      - uses: actions/checkout@v7
+        if: ${{ github.ref != 'refs/heads/main' || steps.release-please.outputs.release_created == 'true' }}
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve immutable release tag
+        id: resolve
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          RELEASE_CREATED: ${{ steps.release-please.outputs.release_created }}
+          RELEASE_TAG: ${{ steps.release-please.outputs.tag_name }}
+          RELEASE_SHA: ${{ steps.release-please.outputs.sha }}
         run: |
           set -euo pipefail
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag must be a v-prefixed semantic version (got '${TAG}')." >&2
-            exit 1
-          fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists."
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            if [[ "${RELEASE_CREATED}" != "true" ]]; then
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            tag="${RELEASE_TAG}"
+            if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::release-please produced unexpected tag: ${tag}" >&2
+              exit 1
+            fi
+            # Draft GitHub Releases do not create a git tag ref until published;
+            # push the tag explicitly so downstream checkout steps resolve it.
+            target_sha="${RELEASE_SHA:-$GITHUB_SHA}"
+            git fetch origin "refs/tags/${tag}:refs/tags/${tag}" 2>/dev/null || true
+            if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              git tag "${tag}" "${target_sha}"
+              git push origin "refs/tags/${tag}"
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Release tag must be a v-prefixed semantic version (got '${tag}')." >&2
+              exit 1
+            fi
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          args=("${TAG}" --title "${TAG}" --generate-notes)
-          if [[ "${TAG}" == *-* ]]; then
-            args+=(--prerelease)
-          fi
-          gh release create "${args[@]}"
+          {
+            echo "should_release=true"
+            echo "tag=${tag}"
+          } >> "$GITHUB_OUTPUT"
 
   publish-npm:
     name: Publish npm packages
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/release-packages.yml
     with:
-      tag: ${{ needs.release-please.outputs.tag_name }}
+      tag: ${{ needs.version.outputs.tag }}
     secrets: inherit
 
   publish-crates:
     name: Publish crates.io packages
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    permissions:
+      contents: read
     uses: ./.github/workflows/release-crates.yml
     with:
-      tag: ${{ needs.release-please.outputs.tag_name }}
+      tag: ${{ needs.version.outputs.tag }}
     secrets: inherit
+
+  finalize:
+    name: Publish GitHub Release
+    needs:
+      - version
+      - publish-npm
+      - publish-crates
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Finalize GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            args=("${TAG}" --title "${TAG}" --generate-notes)
+            if [[ "${TAG}" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          elif [[ "${TAG}" == *-* ]]; then
+            gh release edit "${TAG}" --draft=false --prerelease
+          else
+            gh release edit "${TAG}" --draft=false --latest
+          fi
