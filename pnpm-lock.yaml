@@ -216,7 +216,7 @@ importers:
         specifier: catalog:vitest
         version: 4.1.12(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4))
 
-  js/packages/boxide-js:
+  js/packages/boxide:
     dependencies:
       '@boxide/protocol-rbep':
         specifier: workspace:*
