@@ -21,7 +21,8 @@
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.mts",
   "files": [
-    "dist"
+    "dist",
+    "!dist/*.node"
   ],
   "napi": {
     "binaryName": "remote-fs",
@@ -36,8 +37,8 @@
   },
   "scripts": {
     "build": "tsdown",
-    "build:native": "napi build --platform --release --binary-only --output-dir . --manifest-path ../../../crates/boxide-napi/Cargo.toml",
-    "build:native:debug": "napi build --platform --binary-only --output-dir . --manifest-path ../../../crates/boxide-napi/Cargo.toml",
+    "build:native": "napi build --platform --release --output-dir ./src --js binding.cjs --dts binding.d.ts --manifest-path ../../../crates/boxide-napi/Cargo.toml",
+    "build:native:debug": "napi build --platform --output-dir ./src --js binding.cjs --dts binding.d.ts --manifest-path ../../../crates/boxide-napi/Cargo.toml",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
