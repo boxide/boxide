@@ -163,8 +163,8 @@ jobs:
         working-directory: js/packages/remote-fs
         run: |
           pnpm exec napi create-npm-dirs
-          pnpm exec napi artifacts --output-dir ./npm
-          pnpm exec napi prepublish -t npm --no-gh-release
+          pnpm exec napi artifacts --output-dir ./artifacts --npm-dir ./npm
+          pnpm exec napi prepublish -t npm --no-gh-release --root-publisher pnpm
 
       - name: Build JS packages
         run: pnpm build
