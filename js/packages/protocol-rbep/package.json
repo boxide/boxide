@@ -4,6 +4,11 @@
   "description": "Runtime-agnostic RBEP v1 wire framing, session state machines, and Protobuf types",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boxide/boxide.git",
+    "directory": "js/packages/protocol-rbep"
+  },
   "publishConfig": {
     "access": "public"
   },

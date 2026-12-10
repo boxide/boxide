@@ -4,6 +4,11 @@
   "description": "RBEP v1 TypeScript SDK combining protocol, remote exec, and remote fs packages",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boxide/boxide.git",
+    "directory": "js/packages/boxide"
+  },
   "publishConfig": {
     "access": "public"
   },

@@ -4,6 +4,11 @@
   "description": "RBEP v1 host filesystem server and optional native cross-platform bindings",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boxide/boxide.git",
+    "directory": "js/packages/remote-fs"
+  },
   "publishConfig": {
     "access": "public"
   },

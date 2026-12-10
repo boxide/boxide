@@ -3,6 +3,7 @@ name = "boxide-proto"
 description = "Generated Rust types for the RBEP v1 (Remote Box Exec Protocol) wire schema"
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 version.workspace = true
 
