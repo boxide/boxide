@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "include-component-in-tag": false,
+      "changelog-path": "CHANGELOG.md",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "json",
+          "path": "js/packages/boxide/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "js/packages/protocol-rbep/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "js/packages/remote-exec/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "js/packages/remote-fs/package.json",
+          "jsonpath": "$.version"
+        }
+      ]
+    }
+  }
+}
