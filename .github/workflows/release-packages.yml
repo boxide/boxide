@@ -1,28 +1,29 @@
 # Publish npm packages (including cross-platform `@boxide/remote-fs-<target>`
-# napi-rs binaries via npm OIDC Trusted Publishing) and Rust crates to crates.io.
+# napi-rs binaries via npm OIDC Trusted Publishing).
+#
+# Immutable release contract:
+#   - Every publish job checks out an immutable `refs/tags/vX.Y.Z` (or
+#     prerelease `vX.Y.Z-<pre>`) tag and verifies that `Cargo.toml` and
+#     `package.json` match the tag version before building or publishing.
+#   - Mutable branches (such as `main`) can never be published directly.
 name: Release packages
 
 on:
   workflow_call:
     inputs:
-      ref:
-        description: Git ref (tag or SHA) to publish
-        required: false
+      tag:
+        description: Immutable release tag to publish (e.g. v0.1.3)
+        required: true
         type: string
   push:
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
-      packages:
-        description: Package group to publish
+      tag:
+        description: Existing immutable release tag to publish (e.g. v0.1.3)
         required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - npm
-          - crates
+        type: string
 
 permissions:
   contents: read
@@ -32,9 +33,63 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  resolve:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      ref: ${{ steps.check.outputs.ref }}
+      npm_tag: ${{ steps.check.outputs.npm_tag }}
+    steps:
+      - name: Resolve tag input
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${INPUT_TAG}"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must be a v-prefixed semantic version (got '${tag}')." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.ref }}
+
+      - name: Verify tag matches Cargo.toml and package.json
+        id: check
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          expected="${TAG#v}"
+          pkg_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          cargo_ver="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          if [[ "${pkg_ver}" != "${expected}" || "${cargo_ver}" != "${expected}" ]]; then
+            echo "::error::Tag ${TAG} does not match manifest versions (Cargo.toml=${cargo_ver}, package.json=${pkg_ver})." >&2
+            exit 1
+          fi
+          npm_tag="latest"
+          if [[ "${expected}" == *-* ]]; then
+            npm_tag="next"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=${npm_tag}" >> "$GITHUB_OUTPUT"
+
   build-napi:
     name: Build N-API (${{ matrix.target }})
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
+    needs: resolve
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -53,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve.outputs.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -78,12 +133,12 @@ jobs:
       - name: Build N-API binary
         working-directory: js/packages/remote-fs
         run: >-
-          pnpm exec napi build --platform --release
+          pnpm exec napi build --platform --release --binary-only --output-dir .
           --manifest-path ../../../crates/boxide-napi/Cargo.toml
           --target ${{ matrix.target }}
 
       - name: Upload N-API binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: napi-${{ matrix.target }}
           path: js/packages/remote-fs/*.node
@@ -91,8 +146,9 @@ jobs:
 
   release-npm:
     name: Release npm packages
-    needs: build-napi
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
+    needs:
+      - resolve
+      - build-napi
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -100,7 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve.outputs.ref }}
 
       - uses: pnpm/action-setup@v6
         with:
@@ -116,7 +172,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download N-API binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: napi-*
           path: js/packages/remote-fs/artifacts
@@ -133,27 +189,7 @@ jobs:
         run: pnpm build
 
       - name: Verify JS package contents
-        run: pnpm -r --filter "./js/packages/*" publish --access public --no-git-checks --dry-run
+        run: pnpm -r --filter "./js/packages/*" publish --access public --tag "${{ needs.resolve.outputs.npm_tag }}" --no-git-checks --dry-run
 
       - name: Publish JS packages
-        run: pnpm -r --filter "./js/packages/*" publish --access public --no-git-checks
-
-  release-crates:
-    name: Publish crates.io packages
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'crates'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      # Publishes only versions missing from crates.io and waits out rate limits,
-      # so rerunning a failed release safely resumes.
-      - name: Publish Rust crates
-        run: scripts/publish-crates
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: pnpm -r --filter "./js/packages/*" publish --access public --tag "${{ needs.resolve.outputs.npm_tag }}" --no-git-checks
