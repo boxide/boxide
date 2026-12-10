@@ -57,12 +57,7 @@ impl Inner {
   }
 
   pub(crate) fn end_cause(&self) -> EndCause {
-    self
-      .cause
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .clone()
-      .unwrap_or_else(|| EndCause::Ended("ended".into()))
+    self.cause.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| EndCause::Ended("ended".into()))
   }
 
   pub(crate) fn end_error(&self) -> SessionError {

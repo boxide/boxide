@@ -7,8 +7,8 @@ use std::time::Duration;
 use boxide_fs::client::{CacheConfig, FsClient, MountOptions};
 use boxide_fs::server::{HostFs, HostFsBuilder, PathPolicy, PathPolicyBuilder};
 use boxide_fs::{
-  ChannelTransport, ClientTransport, Error, ErrorKind, FsBackend, FsBackendExt, FsCapabilities, FsLayer,
-  RootPolicy, RootPolicyError, ServerTransport, rbep_cap,
+  ChannelTransport, ClientTransport, Error, ErrorKind, FsBackend, FsBackendExt, FsCapabilities, FsLayer, RootPolicy, RootPolicyError,
+  ServerTransport, rbep_cap,
 };
 use boxide_proto::rbep::v1::{self, FsLockMode};
 
@@ -74,11 +74,7 @@ fn mount_options_and_cache_config_defaults_and_chainable_setters() {
 
 #[test]
 fn fs_capabilities_default_and_chainable_setters() {
-  let caps = FsCapabilities::default()
-    .with_case_sensitive(true)
-    .with_symlink(true)
-    .with_compound(true)
-    .with_watch(true);
+  let caps = FsCapabilities::default().with_case_sensitive(true).with_symlink(true).with_compound(true).with_watch(true);
 
   let strings = caps.to_rbep_strings();
   assert!(strings.contains(&rbep_cap::CASE_SENSITIVE.to_owned()));

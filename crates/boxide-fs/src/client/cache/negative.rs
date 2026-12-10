@@ -166,86 +166,86 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-  use std::time::Duration;
   use super::*;
+  use std::time::Duration;
 
-#[test]
-fn neg_cache_expiry_and_invalidation() {
-  let cache = NegativeCache::new(16, Duration::from_millis(40));
-  cache.insert(1, "missing.txt");
-  cache.insert(1, "other.txt");
-  cache.insert(2, "sibling.txt");
+  #[test]
+  fn neg_cache_expiry_and_invalidation() {
+    let cache = NegativeCache::new(16, Duration::from_millis(40));
+    cache.insert(1, "missing.txt");
+    cache.insert(1, "other.txt");
+    cache.insert(2, "sibling.txt");
 
-  assert!(cache.contains(1, "missing.txt"));
-  assert!(cache.contains(1, "other.txt"));
-  assert!(cache.contains(2, "sibling.txt"));
+    assert!(cache.contains(1, "missing.txt"));
+    assert!(cache.contains(1, "other.txt"));
+    assert!(cache.contains(2, "sibling.txt"));
 
-  cache.invalidate(1, "missing.txt");
-  assert!(!cache.contains(1, "missing.txt"));
-  assert!(cache.contains(1, "other.txt"));
+    cache.invalidate(1, "missing.txt");
+    assert!(!cache.contains(1, "missing.txt"));
+    assert!(cache.contains(1, "other.txt"));
 
-  cache.invalidate_parent(1);
-  assert!(!cache.contains(1, "other.txt"));
-  assert!(cache.contains(2, "sibling.txt"));
+    cache.invalidate_parent(1);
+    assert!(!cache.contains(1, "other.txt"));
+    assert!(cache.contains(2, "sibling.txt"));
 
-  std::thread::sleep(Duration::from_millis(60));
-  assert!(!cache.contains(2, "sibling.txt"));
-}
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!cache.contains(2, "sibling.txt"));
+  }
 
-#[test]
-fn neg_cache_fifo_eviction() {
-  let cache = NegativeCache::new(3, Duration::from_secs(60));
-  cache.insert(1, "a");
-  cache.insert(1, "b");
-  cache.insert(1, "c");
-  assert_eq!(cache.len(), 3);
+  #[test]
+  fn neg_cache_fifo_eviction() {
+    let cache = NegativeCache::new(3, Duration::from_secs(60));
+    cache.insert(1, "a");
+    cache.insert(1, "b");
+    cache.insert(1, "c");
+    assert_eq!(cache.len(), 3);
 
-  cache.insert(1, "d");
-  assert_eq!(cache.len(), 3);
-  assert!(!cache.contains(1, "a"));
-  assert!(cache.contains(1, "b"));
-  assert!(cache.contains(1, "c"));
-  assert!(cache.contains(1, "d"));
+    cache.insert(1, "d");
+    assert_eq!(cache.len(), 3);
+    assert!(!cache.contains(1, "a"));
+    assert!(cache.contains(1, "b"));
+    assert!(cache.contains(1, "c"));
+    assert!(cache.contains(1, "d"));
 
-  cache.clear();
-  assert!(cache.is_empty());
-}
+    cache.clear();
+    assert!(cache.is_empty());
+  }
 
-// ROOT CAUSE:
-//
-// On case-insensitive executors (Windows NTFS, macOS APFS) where
-// `FsMounted.case_insensitive == true`, a negative lookup for `"FOO.TXT"`
-// followed by creating `"foo.txt"` invalidated only the exact key `"foo.txt"`.
-//
-// Before the fix, `"FOO.TXT"` remained in `NegativeCache` and an immediate
-// `open("FOO.TXT")` failed with stale `ENOENT` until the 1s TTL expired.
-// The fix folds keys to lowercase when `case_insensitive` is true while
-// keeping case-sensitive caches distinct.
-#[test]
-fn neg_cache_case_insensitivity_evicts_across_casing() {
-  let insensitive = NegativeCache::with_case_sensitivity(16, Duration::from_secs(60), true);
-  insensitive.insert(1, "FOO.TXT");
-  assert!(insensitive.contains(1, "FOO.TXT"));
-  assert!(insensitive.contains(1, "foo.txt"));
-  assert!(insensitive.contains(1, "Foo.Txt"));
+  // ROOT CAUSE:
+  //
+  // On case-insensitive executors (Windows NTFS, macOS APFS) where
+  // `FsMounted.case_insensitive == true`, a negative lookup for `"FOO.TXT"`
+  // followed by creating `"foo.txt"` invalidated only the exact key `"foo.txt"`.
+  //
+  // Before the fix, `"FOO.TXT"` remained in `NegativeCache` and an immediate
+  // `open("FOO.TXT")` failed with stale `ENOENT` until the 1s TTL expired.
+  // The fix folds keys to lowercase when `case_insensitive` is true while
+  // keeping case-sensitive caches distinct.
+  #[test]
+  fn neg_cache_case_insensitivity_evicts_across_casing() {
+    let insensitive = NegativeCache::with_case_sensitivity(16, Duration::from_secs(60), true);
+    insensitive.insert(1, "FOO.TXT");
+    assert!(insensitive.contains(1, "FOO.TXT"));
+    assert!(insensitive.contains(1, "foo.txt"));
+    assert!(insensitive.contains(1, "Foo.Txt"));
 
-  insensitive.invalidate(1, "foo.txt");
-  assert!(!insensitive.contains(1, "FOO.TXT"));
-  assert!(!insensitive.contains(1, "foo.txt"));
-  assert!(insensitive.is_empty());
+    insensitive.invalidate(1, "foo.txt");
+    assert!(!insensitive.contains(1, "FOO.TXT"));
+    assert!(!insensitive.contains(1, "foo.txt"));
+    assert!(insensitive.is_empty());
 
-  let sensitive = NegativeCache::with_case_sensitivity(16, Duration::from_secs(60), false);
-  sensitive.insert(1, "FOO.TXT");
-  assert!(sensitive.contains(1, "FOO.TXT"));
-  assert!(!sensitive.contains(1, "foo.txt"));
+    let sensitive = NegativeCache::with_case_sensitivity(16, Duration::from_secs(60), false);
+    sensitive.insert(1, "FOO.TXT");
+    assert!(sensitive.contains(1, "FOO.TXT"));
+    assert!(!sensitive.contains(1, "foo.txt"));
 
-  sensitive.invalidate(1, "foo.txt");
-  assert!(sensitive.contains(1, "FOO.TXT"));
-  sensitive.invalidate(1, "FOO.TXT");
-  assert!(!sensitive.contains(1, "FOO.TXT"));
-}
+    sensitive.invalidate(1, "foo.txt");
+    assert!(sensitive.contains(1, "FOO.TXT"));
+    sensitive.invalidate(1, "FOO.TXT");
+    assert!(!sensitive.contains(1, "FOO.TXT"));
+  }
 
-// ---------------------------------------------------------------------------
-// Prefetcher tests
-// ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Prefetcher tests
+  // ---------------------------------------------------------------------------
 }

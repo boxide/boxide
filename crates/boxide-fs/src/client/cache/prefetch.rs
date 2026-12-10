@@ -426,117 +426,116 @@ impl HandleState {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::{Arc, Mutex};
-  use boxide_proto::rbep::v1::FsData;
   use super::*;
+  use boxide_proto::rbep::v1::FsData;
+  use std::sync::{Arc, Mutex};
 
-
-struct MockReadSource {
-  file_size: u64,
-  requests: Mutex<Vec<(u64, u32)>>,
-}
-
-impl MockReadSource {
-  fn new(file_size: u64) -> Arc<Self> {
-    Arc::new(Self {
-      file_size,
-      requests: Mutex::new(Vec::new()),
-    })
+  struct MockReadSource {
+    file_size: u64,
+    requests: Mutex<Vec<(u64, u32)>>,
   }
 
-  fn recorded(&self) -> Vec<(u64, u32)> {
-    self.requests.lock().unwrap().clone()
-  }
-
-  fn byte_at(offset: u64) -> u8 {
-    ((offset / 4096) ^ (offset & 0xff)) as u8
-  }
-}
-
-#[async_trait::async_trait]
-impl ReadSource for MockReadSource {
-  async fn read_range(&self, _ino: u64, _fh: u64, offset: u64, size: u32) -> Result<FsData, i32> {
-    self.requests.lock().unwrap().push((offset, size));
-    if offset >= self.file_size {
-      return Ok(FsData {
-        data: Vec::new(),
-        eof: true,
-      });
+  impl MockReadSource {
+    fn new(file_size: u64) -> Arc<Self> {
+      Arc::new(Self {
+        file_size,
+        requests: Mutex::new(Vec::new()),
+      })
     }
-    let avail = (self.file_size - offset).min(size as u64) as usize;
-    let mut data = Vec::with_capacity(avail);
-    for i in 0..avail {
-      data.push(Self::byte_at(offset + i as u64));
+
+    fn recorded(&self) -> Vec<(u64, u32)> {
+      self.requests.lock().unwrap().clone()
     }
-    let eof = offset + avail as u64 >= self.file_size;
-    Ok(FsData { data, eof })
-  }
-}
 
-#[tokio::test]
-async fn prefetcher_two_stage_scaling_and_backward_seek() {
-  let file_size = 64 * 1024 * 1024;
-  let source = MockReadSource::new(file_size);
-  let prefetcher = Prefetcher::new(Arc::clone(&source));
-
-  // Read sequentially in 128 KiB chunks across multiple prefetch windows.
-  let chunk_size = 128 * 1024u32;
-  let mut offset = 0u64;
-  let target = (INITIAL_REQUEST_SIZE * 4) as u64;
-  while offset < target {
-    let data = prefetcher.read(10, 1, offset, chunk_size).await.unwrap();
-    assert_eq!(data.len(), chunk_size as usize);
-    assert_eq!(data[0], MockReadSource::byte_at(offset));
-    assert_eq!(data[data.len() - 1], MockReadSource::byte_at(offset + chunk_size as u64 - 1));
-    offset += chunk_size as u64;
+    fn byte_at(offset: u64) -> u8 {
+      ((offset / 4096) ^ (offset & 0xff)) as u8
+    }
   }
 
-  let reqs = source.recorded();
-  assert!(reqs.len() >= 3, "expected scaled prefetch requests, got {reqs:?}");
-  assert_eq!(reqs[0], (0, INITIAL_REQUEST_SIZE as u32));
-  assert_eq!(reqs[1].1, (INITIAL_REQUEST_SIZE * 2).min(MAX_REQUEST_SIZE) as u32);
-  assert_eq!(reqs[2].1, (INITIAL_REQUEST_SIZE * 4).min(MAX_REQUEST_SIZE) as u32);
+  #[async_trait::async_trait]
+  impl ReadSource for MockReadSource {
+    async fn read_range(&self, _ino: u64, _fh: u64, offset: u64, size: u32) -> Result<FsData, i32> {
+      self.requests.lock().unwrap().push((offset, size));
+      if offset >= self.file_size {
+        return Ok(FsData {
+          data: Vec::new(),
+          eof: true,
+        });
+      }
+      let avail = (self.file_size - offset).min(size as u64) as usize;
+      let mut data = Vec::with_capacity(avail);
+      for i in 0..avail {
+        data.push(Self::byte_at(offset + i as u64));
+      }
+      let eof = offset + avail as u64 >= self.file_size;
+      Ok(FsData { data, eof })
+    }
+  }
 
-  // Backward seek within 1 MiB should hit the backward SeekWindow with 0 RPCs.
-  let reqs_before = source.recorded().len();
-  let back_offset = offset - (BACKWARD_SEEK_WINDOW as u64 / 2);
-  let back = prefetcher.read(10, 1, back_offset, 4096).await.unwrap();
-  assert_eq!(back.len(), 4096);
-  assert_eq!(back[0], MockReadSource::byte_at(back_offset));
-  assert_eq!(source.recorded().len(), reqs_before, "backward seek should not issue RPCs");
-}
+  #[tokio::test]
+  async fn prefetcher_two_stage_scaling_and_backward_seek() {
+    let file_size = 64 * 1024 * 1024;
+    let source = MockReadSource::new(file_size);
+    let prefetcher = Prefetcher::new(Arc::clone(&source));
 
-#[tokio::test]
-async fn prefetcher_tolerates_out_of_order_readahead_and_resets_on_random_seek() {
-  let file_size = 64 * 1024 * 1024;
-  let source = MockReadSource::new(file_size);
-  let prefetcher = Prefetcher::new(Arc::clone(&source));
+    // Read sequentially in 128 KiB chunks across multiple prefetch windows.
+    let chunk_size = 128 * 1024u32;
+    let mut offset = 0u64;
+    let target = (INITIAL_REQUEST_SIZE * 4) as u64;
+    while offset < target {
+      let data = prefetcher.read(10, 1, offset, chunk_size).await.unwrap();
+      assert_eq!(data.len(), chunk_size as usize);
+      assert_eq!(data[0], MockReadSource::byte_at(offset));
+      assert_eq!(data[data.len() - 1], MockReadSource::byte_at(offset + chunk_size as u64 - 1));
+      offset += chunk_size as u64;
+    }
 
-  // Initial read starts the 2-stage pipeline (stage 1: 1.125 MiB, stage 2: 2.25 MiB).
-  let first = prefetcher.read(10, 2, 0, 128 * 1024).await.unwrap();
-  assert_eq!(first.len(), 128 * 1024);
+    let reqs = source.recorded();
+    assert!(reqs.len() >= 3, "expected scaled prefetch requests, got {reqs:?}");
+    assert_eq!(reqs[0], (0, INITIAL_REQUEST_SIZE as u32));
+    assert_eq!(reqs[1].1, (INITIAL_REQUEST_SIZE * 2).min(MAX_REQUEST_SIZE) as u32);
+    assert_eq!(reqs[2].1, (INITIAL_REQUEST_SIZE * 4).min(MAX_REQUEST_SIZE) as u32);
 
-  // Out-of-order kernel readahead: read at 256 KiB before 128 KiB.
-  let reqs_before = source.recorded().len();
-  let ooo = prefetcher.read(10, 2, 256 * 1024, 128 * 1024).await.unwrap();
-  assert_eq!(ooo.len(), 128 * 1024);
-  assert_eq!(ooo[0], MockReadSource::byte_at(256 * 1024));
-  let earlier = prefetcher.read(10, 2, 128 * 1024, 128 * 1024).await.unwrap();
-  assert_eq!(earlier[0], MockReadSource::byte_at(128 * 1024));
-  assert_eq!(source.recorded().len(), reqs_before, "out-of-order readahead inside window must not cancel prefetch stream");
+    // Backward seek within 1 MiB should hit the backward SeekWindow with 0 RPCs.
+    let reqs_before = source.recorded().len();
+    let back_offset = offset - (BACKWARD_SEEK_WINDOW as u64 / 2);
+    let back = prefetcher.read(10, 1, back_offset, 4096).await.unwrap();
+    assert_eq!(back.len(), 4096);
+    assert_eq!(back[0], MockReadSource::byte_at(back_offset));
+    assert_eq!(source.recorded().len(), reqs_before, "backward seek should not issue RPCs");
+  }
 
-  // Random seek far past FORWARD_SKIP_TOLERANCE resets window back to INITIAL_REQUEST_SIZE.
-  let far_offset = (INITIAL_REQUEST_SIZE as u64) * 4 + FORWARD_SKIP_TOLERANCE + 1024 * 1024;
-  let jumped = prefetcher.read(10, 2, far_offset, 4096).await.unwrap();
-  assert_eq!(jumped.len(), 4096);
-  assert_eq!(jumped[0], MockReadSource::byte_at(far_offset));
+  #[tokio::test]
+  async fn prefetcher_tolerates_out_of_order_readahead_and_resets_on_random_seek() {
+    let file_size = 64 * 1024 * 1024;
+    let source = MockReadSource::new(file_size);
+    let prefetcher = Prefetcher::new(Arc::clone(&source));
 
-  let reqs = source.recorded();
-  let reset_req = reqs.iter().find(|&&(off, _)| off == far_offset).copied();
-  assert_eq!(reset_req, Some((far_offset, INITIAL_REQUEST_SIZE as u32)), "random seek should reset request size to INITIAL_REQUEST_SIZE");
-}
+    // Initial read starts the 2-stage pipeline (stage 1: 1.125 MiB, stage 2: 2.25 MiB).
+    let first = prefetcher.read(10, 2, 0, 128 * 1024).await.unwrap();
+    assert_eq!(first.len(), 128 * 1024);
 
-// ---------------------------------------------------------------------------
-// WriteBehind tests
-// ---------------------------------------------------------------------------
+    // Out-of-order kernel readahead: read at 256 KiB before 128 KiB.
+    let reqs_before = source.recorded().len();
+    let ooo = prefetcher.read(10, 2, 256 * 1024, 128 * 1024).await.unwrap();
+    assert_eq!(ooo.len(), 128 * 1024);
+    assert_eq!(ooo[0], MockReadSource::byte_at(256 * 1024));
+    let earlier = prefetcher.read(10, 2, 128 * 1024, 128 * 1024).await.unwrap();
+    assert_eq!(earlier[0], MockReadSource::byte_at(128 * 1024));
+    assert_eq!(source.recorded().len(), reqs_before, "out-of-order readahead inside window must not cancel prefetch stream");
+
+    // Random seek far past FORWARD_SKIP_TOLERANCE resets window back to INITIAL_REQUEST_SIZE.
+    let far_offset = (INITIAL_REQUEST_SIZE as u64) * 4 + FORWARD_SKIP_TOLERANCE + 1024 * 1024;
+    let jumped = prefetcher.read(10, 2, far_offset, 4096).await.unwrap();
+    assert_eq!(jumped.len(), 4096);
+    assert_eq!(jumped[0], MockReadSource::byte_at(far_offset));
+
+    let reqs = source.recorded();
+    let reset_req = reqs.iter().find(|&&(off, _)| off == far_offset).copied();
+    assert_eq!(reset_req, Some((far_offset, INITIAL_REQUEST_SIZE as u32)), "random seek should reset request size to INITIAL_REQUEST_SIZE");
+  }
+
+  // ---------------------------------------------------------------------------
+  // WriteBehind tests
+  // ---------------------------------------------------------------------------
 }

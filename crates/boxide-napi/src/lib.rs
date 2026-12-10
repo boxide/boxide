@@ -180,12 +180,8 @@ fn open_host_fs(root: &str, options: Option<NativeHostFsOptions>) -> std::result
   let exclude = opts.exclude.unwrap_or_default();
   let read_only_paths = opts.read_only_paths.unwrap_or_default();
   if !exclude.is_empty() || !read_only_paths.is_empty() {
-    let policy = PathPolicy::builder()
-      .root(Path::new(root))
-      .exclude(exclude)
-      .read_only(read_only_paths)
-      .build()
-      .map_err(|err| err.to_string())?;
+    let policy =
+      PathPolicy::builder().root(Path::new(root)).exclude(exclude).read_only(read_only_paths).build().map_err(|err| err.to_string())?;
     builder = builder.policy(policy);
   }
 
@@ -220,8 +216,8 @@ async fn dispatch_request_bytes_async(fs: &HostFs, request_bytes: &[u8]) -> std:
 mod tests {
   use std::fs;
 
-  use boxide_fs::wire::{errno, linux_flags};
   use boxide_fs::wire::{DEFAULT_MAX_IO_BYTES, ROOT_INO};
+  use boxide_fs::wire::{errno, linux_flags};
   use boxide_proto::rbep::v1;
   use prost::Message;
   use tempfile::TempDir;
@@ -259,7 +255,7 @@ mod tests {
 
     assert!(fs_handle.is_read_only());
     assert_eq!(fs_handle.lock_mode(), v1::FsLockMode::Remote);
-    assert_eq!(fs_handle.root(), fs::canonicalize(&workspace).unwrap());
+    assert_eq!(fs_handle.root(), dunce::canonicalize(&workspace).unwrap());
 
     // Escaping allowed_roots must fail.
     let outside = TempDir::new().unwrap();

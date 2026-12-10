@@ -94,12 +94,9 @@ async fn multiplexes_concurrent_exec_and_fs_streams_over_single_connection() {
     server
   });
 
-  let session = Session::connect(
-    client_io,
-    Hello::new().with_capabilities(vec!["exec".into(), "exec.hold".into(), "fs".into()]),
-  )
-  .await
-  .expect("connect");
+  let session = Session::connect(client_io, Hello::new().with_capabilities(vec!["exec".into(), "exec.hold".into(), "fs".into()]))
+    .await
+    .expect("connect");
 
   let fs_session = session.clone();
 
@@ -178,9 +175,7 @@ async fn incoming_stream_rejected_when_rejected_or_wrong_parity() {
   // 1. Explicitly rejected -> StreamClose(StatusCode::Unsupported).
   let (client_io, server_io) = tokio::io::duplex(64 * 1024);
   let server_task = tokio::spawn(Session::accept(server_io, ServerConfig::default()));
-  let client = Session::connect(client_io, Hello::new().with_capabilities(vec!["exec".into()]))
-    .await
-    .expect("connect");
+  let client = Session::connect(client_io, Hello::new().with_capabilities(vec!["exec".into()])).await.expect("connect");
   let server = server_task.await.expect("server join").expect("accept");
 
   client.reject_incoming_streams();
@@ -221,10 +216,7 @@ async fn incoming_stream_rejected_when_rejected_or_wrong_parity() {
   });
 
   let _client = Session::connect(client_io, Hello::default()).await.expect("connect");
-  tokio::time::timeout(Duration::from_secs(5), server_task)
-    .await
-    .expect("parity check")
-    .expect("join");
+  tokio::time::timeout(Duration::from_secs(5), server_task).await.expect("parity check").expect("join");
 }
 
 #[tokio::test]

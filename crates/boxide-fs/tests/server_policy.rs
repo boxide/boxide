@@ -205,7 +205,6 @@ async fn host_fs_path_policy_enforces_excludes_symlinks_and_read_only() {
   ));
 }
 
-
 #[tokio::test]
 async fn policy_fails_closed_for_unknown_or_forgotten_inode() {
   let dir = TempDir::new().unwrap();
@@ -355,11 +354,7 @@ async fn policy_blocks_uppercase_ssh_and_env_on_case_insensitive_policy() {
   fs::write(dir.path().join(".ssh/id_ed25519"), b"private").unwrap();
   fs::write(dir.path().join(".env.production"), b"SECRET=1").unwrap();
 
-  let policy = PathPolicy::builder()
-    .exclude([".ssh", "**/.env.production"])
-    .case_insensitive(true)
-    .build()
-    .unwrap();
+  let policy = PathPolicy::builder().exclude([".ssh", "**/.env.production"]).case_insensitive(true).build().unwrap();
   let host_fs = HostFs::builder(dir.path()).policy(policy).build().unwrap();
 
   let ssh_resp = call(

@@ -103,9 +103,7 @@ async fn bench_rbep_and_exec() -> Vec<BenchEntry> {
     }
   });
 
-  let client = Session::connect(client_io, Hello::default().with_capabilities(vec!["exec".into()]))
-    .await
-    .expect("connect");
+  let client = Session::connect(client_io, Hello::default().with_capabilities(vec!["exec".into()])).await.expect("connect");
 
   // Warmup
   run_exec_once(&client).await;
@@ -411,17 +409,11 @@ async fn bench_fuse3_linux(root: &Path) -> Vec<BenchEntry> {
   };
 
   let server_task = tokio::spawn(async move {
-    let _ = HostFs::serve(mount_req, server_transport, move |m| {
-      HostFs::builder(&root_owned).writable(!m.read_only).build()
-    })
-    .await;
+    let _ = HostFs::serve(mount_req, server_transport, move |m| HostFs::builder(&root_owned).writable(!m.read_only).build()).await;
   });
 
   let mnt_path = mountpoint.path().to_path_buf();
-  let handle = MountOptions::new(mnt_path.to_string_lossy().into_owned())
-    .mount_fuse(client_transport)
-    .await
-    .expect("mount_fuse");
+  let handle = MountOptions::new(mnt_path.to_string_lossy().into_owned()).mount_fuse(client_transport).await.expect("mount_fuse");
 
   let entries = tokio::task::spawn_blocking(move || {
     let small_dir = mnt_path.join("small");

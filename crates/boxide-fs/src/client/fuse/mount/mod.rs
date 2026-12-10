@@ -1,6 +1,6 @@
 //! FUSE3 mount lifecycle: [`MountGuard`] and [`spawn_mount`].
 
-mod target;
+pub(super) mod target;
 
 pub(crate) use target::detach;
 

@@ -39,18 +39,13 @@ async fn ping_pong_replies_to_server_and_ends_on_missed_pongs() {
     while server.recv().await.is_some() {}
   });
 
-  let session = Session::connect_with_ping_interval(client_io, Hello::default(), Duration::from_millis(20))
-    .await
-    .expect("connect");
+  let session = Session::connect_with_ping_interval(client_io, Hello::default(), Duration::from_millis(20)).await.expect("connect");
 
   let err = tokio::time::timeout(Duration::from_secs(5), session.ended())
     .await
     .expect("session should end after missed pongs")
     .expect_err("missed pongs must end with error");
-  assert!(
-    matches!(err, SessionError::Ended(ref msg) if msg.contains("pings were not answered")),
-    "unexpected error: {err:?}"
-  );
+  assert!(matches!(err, SessionError::Ended(ref msg) if msg.contains("pings were not answered")), "unexpected error: {err:?}");
   assert!(session.is_ended());
 
   tokio::time::timeout(Duration::from_secs(5), server_task)
@@ -99,8 +94,5 @@ async fn clean_stream_close_and_session_close() {
 
   assert!(matches!(session.open_exec(rbep::ExecStart::default()), Err(SessionError::Ended(_))));
 
-  tokio::time::timeout(Duration::from_secs(5), server_task)
-    .await
-    .expect("server received closes")
-    .expect("join");
+  tokio::time::timeout(Duration::from_secs(5), server_task).await.expect("server received closes").expect("join");
 }

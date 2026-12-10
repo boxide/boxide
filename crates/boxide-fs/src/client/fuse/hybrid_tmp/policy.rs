@@ -12,7 +12,8 @@ use crate::wire::{FileName, linux_flags};
 pub(crate) const HYBRID_LOCAL_FH_BIT: u64 = 1 << 62;
 
 /// Default actor-local tmpfs directory backing hybrid `/tmp` entries.
-pub(crate) const DEFAULT_BACKING_DIR: &str = "/run/boxide/tmp-local";
+#[cfg(test)]
+pub(super) const DEFAULT_BACKING_DIR: &str = "/run/boxide/tmp-local";
 
 /// File kind for a local overlay inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
