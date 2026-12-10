@@ -193,7 +193,12 @@ impl Fanout {
           }
         }
       }
-      Output::Exit(exit) => self.finished = Some(exit.clone()),
+      Output::Exit(exit) => {
+        if let Some(screen) = self.screen.as_mut() {
+          screen.on_exit();
+        }
+        self.finished = Some(exit.clone());
+      }
     }
     answers
   }

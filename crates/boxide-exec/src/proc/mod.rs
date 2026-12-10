@@ -4,6 +4,7 @@
 mod fanout;
 mod seats;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 use crate::exit::ended;
+use crate::program_status::ProgramStatus;
 use crate::screen::Screen;
 use crate::{Error, Exit, Input, Output, Spec, TermFallback, platform};
 
@@ -34,6 +36,9 @@ pub struct Proc {
   pid: i64,
   tty: bool,
   started_at_ms: i64,
+  /// Monotonically non-decreasing Unix timestamp in milliseconds of the last
+  /// observed stdout/stderr output or stdin input.
+  last_activity_ms: AtomicI64,
   run_id: String,
   /// The terminal type the executor set instead of the client's.
   term_fallback: Option<TermFallback>,
@@ -88,6 +93,28 @@ impl Proc {
     self.started_at_ms
   }
 
+  /// Returns the Unix timestamp in milliseconds of the last observed stdout,
+  /// stderr, or stdin activity (initialized to [`Proc::started_at_ms`]).
+  pub fn last_activity_ms(&self) -> i64 {
+    self.last_activity_ms.load(Ordering::Relaxed)
+  }
+
+  /// Returns the sanitized terminal window title (`OSC 0` / `OSC 2`), or
+  /// `None` for pipe processes or when no title has been set.
+  pub fn title(&self) -> Option<String> {
+    lock_fanout(&self.fanout).screen.as_ref().and_then(Screen::title)
+  }
+
+  /// Returns active OSC 7501 program status records in recency order (oldest
+  /// to newest), or an empty vector for pipe processes.
+  pub fn program_status(&self) -> Vec<ProgramStatus> {
+    lock_fanout(&self.fanout).screen.as_ref().map(Screen::program_status).unwrap_or_default()
+  }
+
+  fn touch_activity(&self) {
+    self.last_activity_ms.fetch_max(now_ms(), Ordering::Relaxed);
+  }
+
   /// Returns the invocation identifier associated with this process, if any.
   pub fn run_id(&self) -> &str {
     &self.run_id
@@ -112,12 +139,14 @@ impl Proc {
     let screen = spec.tty.filter(|_| tty).map(Screen::new);
     let (input, input_rx) = mpsc::channel(INPUT_QUEUE);
     let (exit_tx, exited) = watch::channel(None);
+    let started_at_ms = now_ms();
     let proc = Arc::new(Self {
       id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
       argv: spec.argv.clone(),
       pid,
       tty,
-      started_at_ms: now_ms(),
+      started_at_ms,
+      last_activity_ms: AtomicI64::new(started_at_ms),
       run_id: spec.run_id.clone(),
       term_fallback,
       input,
@@ -153,8 +182,13 @@ impl Proc {
       self.signal_process(name);
       return;
     }
+    let is_stdin = matches!(input, Input::Stdin(_));
     match self.input.try_send(input) {
-      Ok(()) => {}
+      Ok(()) => {
+        if is_stdin {
+          self.touch_activity();
+        }
+      }
       Err(TrySendError::Closed(_)) => {
         // The input task ends with the process; late input has nowhere to go.
         tracing::debug!("process {}: input after the process ended", self.id);
@@ -177,7 +211,12 @@ impl Proc {
       self.signal_process(name);
       return Ok(());
     }
-    self.input.send(input).await.map_err(|_| Error::ProcessEnded)
+    let is_stdin = matches!(input, Input::Stdin(_));
+    self.input.send(input).await.map_err(|_| Error::ProcessEnded)?;
+    if is_stdin {
+      self.touch_activity();
+    }
+    Ok(())
   }
 
   /// Returns the process's exit status if it has already exited.
@@ -213,6 +252,9 @@ impl Proc {
   /// Records `event` and fans it out: to each viewer without waiting, and to
   /// the owner, whom the process waits for. No lock is held while it waits.
   pub(crate) async fn emit(&self, event: Output) {
+    if matches!(event, Output::Stdout(_) | Output::Stderr(_)) {
+      self.touch_activity();
+    }
     let _order = self.owner_order.lock().await;
     let (owner, answers) = lock_fanout(&self.fanout).deliver(&event);
     if !answers.is_empty() {

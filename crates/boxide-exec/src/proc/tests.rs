@@ -244,3 +244,85 @@ async fn bounded_input_queue_applies_backpressure_until_drained() {
     .expect("send_input must resume once capacity is freed")
     .expect("enqueue after drain");
 }
+
+#[tokio::test]
+async fn proc_title_and_program_status_track_osc_and_prune_on_exit() {
+  use crate::program_status::{BlockedKind, ProgramState};
+
+  let (proc, ends) = terminal_proc(24, 80);
+  assert_eq!(proc.title(), None);
+  assert!(proc.program_status().is_empty());
+
+  emit_now(&proc, "\x1b]2;my-editor\x07\x1b]7501;state=blocked:kind=auth:id=login:app=cli\x1b\\\x1b]7501;state=done:id=init\x1b\\");
+  assert_eq!(proc.title().as_deref(), Some("my-editor"));
+  let statuses = proc.program_status();
+  assert_eq!(statuses.len(), 2);
+  assert_eq!(statuses[0].state, ProgramState::Blocked);
+  assert_eq!(statuses[0].kind, Some(BlockedKind::Auth));
+  assert_eq!(statuses[1].state, ProgramState::Done);
+
+  // Process exit prunes Working and Blocked while keeping Done and Error.
+  proc.finish(&ends.exit, exit(Some(0), "")).await;
+  let after_exit = proc.program_status();
+  assert_eq!(after_exit.len(), 1);
+  assert_eq!(after_exit[0].id.as_deref(), Some("init"));
+  assert_eq!(after_exit[0].state, ProgramState::Done);
+
+  // Pipe processes have no terminal model and return None / empty.
+  let (pipe_proc, _pipe_ends) = Proc::new(&Spec::new(["cat"]), -1, false, None);
+  assert_eq!(pipe_proc.title(), None);
+  assert!(pipe_proc.program_status().is_empty());
+}
+
+#[tokio::test]
+async fn osc_7501_query_response_is_sent_only_when_detached() {
+  use crate::program_status::QUERY_RESPONSE;
+
+  let (proc, mut ends) = terminal_proc(24, 80);
+
+  // Detached (no interactive client): host answers OSC 7501;? immediately.
+  emit_now(&proc, "\x1b]7501;?\x1b\\");
+  let reply = ends.input.try_recv().expect("detached query response");
+  assert!(matches!(reply, Input::Stdin(ref b) if b == QUERY_RESPONSE));
+
+  // Attached writable client: host holds the answer while the client is present.
+  let client = proc.join(Some((24, 80)), false);
+  emit_now(&proc, "\x1b]7501;?\x1b\\");
+  assert!(ends.input.try_recv().is_err(), "attached client should answer queries itself");
+
+  // Dropping the client before it types flushes the buffered answer.
+  drop(client);
+  let flushed = ends.input.try_recv().expect("flushed query response after detach");
+  assert!(matches!(flushed, Input::Stdin(ref b) if b == QUERY_RESPONSE));
+}
+
+#[tokio::test]
+async fn last_activity_ms_updates_on_output_and_stdin() {
+  let (proc, mut ends) = terminal_proc(24, 80);
+  let started = proc.started_at_ms();
+  assert_eq!(proc.last_activity_ms(), started);
+
+  tokio::time::sleep(Duration::from_millis(5)).await;
+  proc.emit(Output::Stdout(Bytes::from_static(b"out"))).await;
+  let after_stdout = proc.last_activity_ms();
+  assert!(after_stdout > started, "expected stdout to advance last_activity_ms");
+
+  tokio::time::sleep(Duration::from_millis(5)).await;
+  proc.send(Input::Stdin(b"a".to_vec()));
+  let after_send = proc.last_activity_ms();
+  assert!(after_send > after_stdout, "expected Proc::send stdin to advance last_activity_ms");
+
+  tokio::time::sleep(Duration::from_millis(5)).await;
+  proc.send_input(Input::Stdin(b"b".to_vec())).await.unwrap();
+  let after_send_input = proc.last_activity_ms();
+  assert!(after_send_input > after_send, "expected Proc::send_input stdin to advance last_activity_ms");
+
+  let client = proc.join(Some((24, 80)), false);
+  tokio::time::sleep(Duration::from_millis(5)).await;
+  client.send(Input::Stdin(b"c".to_vec())).await.unwrap();
+  let after_client_send = proc.last_activity_ms();
+  assert!(after_client_send > after_send_input, "expected Client::send stdin to advance last_activity_ms");
+
+  // Drain input channel so `ends` is exercised cleanly.
+  while ends.input.try_recv().is_ok() {}
+}

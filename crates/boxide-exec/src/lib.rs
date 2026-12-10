@@ -66,6 +66,7 @@ mod platform;
 #[path = "platform/windows.rs"]
 mod platform;
 mod proc;
+mod program_status;
 mod proto;
 mod pty;
 mod screen;
@@ -77,4 +78,5 @@ pub use error::Error;
 pub use exit::Exit;
 pub use host::{Host, RETENTION};
 pub use proc::{Client, Live, Proc, RecvError, Subscriber, Subscription, TryRecvError};
+pub use program_status::{BlockedKind, ProgramState, ProgramStatus};
 pub use types::{Event, FALLBACK_TERM, Input, Output, Spec, TermFallback};

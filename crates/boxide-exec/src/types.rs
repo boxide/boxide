@@ -15,6 +15,11 @@ pub struct TermFallback {
 /// The terminal type used when the client's has no terminfo entry here.
 pub const FALLBACK_TERM: &str = "xterm-256color";
 
+/// Environment variable carrying the per-PTY OSC 7577 resume token.
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-resume>
+pub(crate) const OSC7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
+
 /// An output event emitted by a running or finished process.
 #[non_exhaustive]
 #[derive(Debug, Clone)]

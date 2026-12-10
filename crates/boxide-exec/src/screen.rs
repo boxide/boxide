@@ -11,11 +11,19 @@
 
 use std::num::NonZeroU16;
 
+use crate::program_status::{self, ProgramStatus, ProgramStatusStore, is_control_char};
+
+/// Maximum UTF-8 byte length retained for a sanitized window title.
+const MAX_TITLE_BYTES: usize = 256;
+
 /// A process's terminal, fed with the same bytes as its replay buffer.
 pub(crate) struct Screen {
   parser: vt100::Parser<Extras>,
   /// Whether the program has written anything.
   written: bool,
+  /// Tracks a trailing `ESC` (`0x1b`) across chunks so `RIS` (`ESC c`) is
+  /// observed even when split across read boundaries.
+  pending_esc: bool,
 }
 
 /// What the model tracks beside `vt100`.
@@ -35,7 +43,10 @@ struct Extras {
   /// The cursor color the program set with OSC 12, until it resets it with
   /// OSC 112.
   cursor_color: Option<Vec<u8>>,
-  title: Option<Vec<u8>>,
+  /// Sanitized window title set via OSC 0 or OSC 2.
+  title: Option<String>,
+  /// Structured program status records set via OSC 7501.
+  program_status: ProgramStatusStore,
   /// Answers to the queries in the bytes processed last that the model can
   /// answer, a cursor position report with the cursor where its query
   /// found it.
@@ -50,6 +61,14 @@ impl Extras {
   fn keyboard_flags(&self, alternate: bool) -> u16 {
     self.keyboard[usize::from(alternate)].last().copied().unwrap_or(0)
   }
+
+  fn set_title(&mut self, raw: &[u8]) {
+    self.title = sanitize_title(raw);
+  }
+
+  fn on_ris(&mut self) {
+    self.program_status.clear_all();
+  }
 }
 
 // The kitty keyboard protocol keeps one stack of flags per screen:
@@ -60,13 +79,26 @@ const KEYBOARD_STACK: usize = 16;
 
 impl vt100::Callbacks for Extras {
   fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-    self.title = Some(title.to_vec());
+    self.set_title(title);
   }
 
   fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
     match params {
+      // `vt100` only dispatches two-parameter OSC 0/2 to `set_window_title`;
+      // titles containing `;` arrive here with 3+ parameters.
+      [b"0" | b"2", first, rest @ ..] if !rest.is_empty() => {
+        let joined = join_osc_params(first, rest);
+        self.set_title(&joined);
+      }
       [b"12", color, ..] if *color != b"?" => self.cursor_color = Some(color.to_vec()),
       [b"112", ..] => self.cursor_color = None,
+      [b"133", b"A", ..] => self.program_status.prune_active(),
+      [b"7501", b"?"] => self.answers.extend_from_slice(program_status::QUERY_RESPONSE),
+      [b"7501", payload] => self.program_status.apply_osc(payload),
+      [b"7501", first, rest @ ..] => {
+        let joined = join_osc_params(first, rest);
+        self.program_status.apply_osc(&joined);
+      }
       _ => {}
     }
   }
@@ -148,6 +180,7 @@ impl Screen {
     Self {
       parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Extras::default()),
       written: false,
+      pending_esc: false,
     }
   }
 
@@ -158,12 +191,47 @@ impl Screen {
     self.written
   }
 
+  /// Returns the sanitized window title set via OSC 0 or OSC 2, if any.
+  pub(crate) fn title(&self) -> Option<String> {
+    self.parser.callbacks().title.clone()
+  }
+
+  /// Returns a snapshot of active OSC 7501 program status records.
+  pub(crate) fn program_status(&self) -> Vec<ProgramStatus> {
+    self.parser.callbacks().program_status.snapshot()
+  }
+
+  /// Drops in-progress (`Working` / `Blocked`) OSC 7501 records when the
+  /// process exits while preserving `Done` and `Error`.
+  pub(crate) fn on_exit(&mut self) {
+    self.parser.callbacks_mut().program_status.prune_active();
+  }
+
   /// Follows `bytes` and returns the answers a terminal would send to the
   /// queries in them the model can answer: the cursor position (DSR 6), the
-  /// status (DSR 5) and the primary device attributes (DA1).
+  /// status (DSR 5), the primary device attributes (DA1), and OSC 7501
+  /// capability queries.
   pub(crate) fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
     self.written |= !bytes.is_empty();
-    self.parser.process(bytes);
+    // NOTICE: `vt100` handles RIS (`ESC c`) internally without invoking a
+    // callback. Split the stream right after every `ESC c` so `Extras::on_ris`
+    // observes the reset at its exact position relative to surrounding OSCs.
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+      if self.pending_esc {
+        self.pending_esc = b == 0x1b;
+        if b == b'c' {
+          self.parser.process(&bytes[start..=i]);
+          self.parser.callbacks_mut().on_ris();
+          start = i + 1;
+        }
+      } else if b == 0x1b {
+        self.pending_esc = true;
+      }
+    }
+    if start < bytes.len() {
+      self.parser.process(&bytes[start..]);
+    }
     std::mem::take(&mut self.parser.callbacks_mut().answers)
   }
 
@@ -214,11 +282,40 @@ impl Screen {
     }
     if let Some(title) = &extras.title {
       out.extend_from_slice(b"\x1b]2;");
-      out.extend_from_slice(title);
+      out.extend_from_slice(title.as_bytes());
       out.push(0x07);
     }
+    extras.program_status.write_redraw(&mut out);
     out
   }
+}
+
+fn join_osc_params(first: &[u8], rest: &[&[u8]]) -> Vec<u8> {
+  let len = first.len() + rest.iter().map(|part| 1 + part.len()).sum::<usize>();
+  let mut out = Vec::with_capacity(len);
+  out.extend_from_slice(first);
+  for part in rest {
+    out.push(b';');
+    out.extend_from_slice(part);
+  }
+  out
+}
+
+/// Sanitizes an OSC 0 / OSC 2 window title to valid UTF-8 with control
+/// characters removed and length capped at [`MAX_TITLE_BYTES`].
+fn sanitize_title(raw: &[u8]) -> Option<String> {
+  let decoded = String::from_utf8_lossy(raw);
+  let mut out = String::with_capacity(decoded.len().min(MAX_TITLE_BYTES));
+  for ch in decoded.chars() {
+    if is_control_char(ch) {
+      continue;
+    }
+    if out.len() + ch.len_utf8() > MAX_TITLE_BYTES {
+      break;
+    }
+    out.push(ch);
+  }
+  (!out.is_empty()).then_some(out)
 }
 
 /// The program's main screen while it is on the alternate one, with the
@@ -369,5 +466,78 @@ mod tests {
     assert!(!attached.screen().alternate_screen());
     assert_eq!(attached.screen().contents(), program.screen().contents());
     assert_eq!(attached.screen().cursor_position(), program.screen().cursor_position());
+  }
+
+  #[test]
+  fn title_sanitizes_control_chars_caps_length_and_supports_osc_0_and_2() {
+    let mut screen = Screen::new((5, 20));
+    assert_eq!(screen.title(), None);
+
+    // OSC 0 sets window title; C0, DEL, and C1 control chars are stripped.
+    screen.process(b"\x1b]0;hi\x01\x1f\x7f\xc2\x85world\x07");
+    assert_eq!(screen.title().as_deref(), Some("hiworld"));
+
+    // OSC 2 with semicolons is preserved intact.
+    screen.process(b"\x1b]2;a;b;c\x07");
+    assert_eq!(screen.title().as_deref(), Some("a;b;c"));
+
+    // Title is capped to MAX_TITLE_BYTES on a valid UTF-8 boundary.
+    let long = format!("\x1b]2;{}\x07", "é".repeat(200));
+    screen.process(long.as_bytes());
+    let title = screen.title().expect("capped title");
+    assert!(title.len() <= MAX_TITLE_BYTES);
+    assert_eq!(title, "é".repeat(MAX_TITLE_BYTES / 2));
+
+    // Empty title clears it.
+    screen.process(b"\x1b]2;\x07");
+    assert_eq!(screen.title(), None);
+  }
+
+  #[test]
+  fn osc_7501_query_returns_capability_response() {
+    let mut screen = Screen::new((24, 80));
+    let answers = screen.process(b"\x1b]7501;?\x1b\\");
+    assert_eq!(answers, program_status::QUERY_RESPONSE);
+  }
+
+  #[test]
+  fn osc_7501_lifecycle_ris_prompt_prune_and_redraw_reemission() {
+    use crate::program_status::{BlockedKind, ProgramState};
+
+    let mut screen = Screen::new((24, 80));
+    screen.process(b"\x1b]7501;state=working:id=a:app=tool:progress=30\x1b\\");
+    screen.process(b"\x1b]7501;state=blocked:id=b:kind=permission\x1b\\");
+    screen.process(b"\x1b]7501;state=done:id=c\x1b\\");
+    screen.process(b"\x1b]7501;state=error:id=d\x1b\\");
+    assert_eq!(screen.program_status().len(), 4);
+
+    // Redraw re-emits all active records so an attaching screen observes them.
+    let mut attached = Screen::new((24, 80));
+    attached.process(&screen.redraw());
+    assert_eq!(attached.program_status(), screen.program_status());
+    assert_eq!(attached.program_status()[1].kind, Some(BlockedKind::Permission));
+
+    // OSC 133;A prunes Working and Blocked while keeping Done and Error.
+    screen.process(b"\x1b]133;A\x07");
+    let states: Vec<_> = screen.program_status().into_iter().map(|s| (s.id, s.state)).collect();
+    assert_eq!(
+      states,
+      vec![
+        (Some("c".into()), ProgramState::Done),
+        (Some("d".into()), ProgramState::Error),
+      ]
+    );
+
+    // RIS (`ESC c`) clears everything, even when split across chunks or mid-chunk.
+    screen.process(b"\x1b");
+    screen.process(b"c\x1b]7501;state=working:id=after-ris\x1b\\");
+    let after: Vec<_> = screen.program_status().into_iter().map(|s| (s.id, s.state)).collect();
+    assert_eq!(after, vec![(Some("after-ris".into()), ProgramState::Working)]);
+
+    // `on_exit` drops Working/Blocked while keeping Done/Error.
+    screen.process(b"\x1b]7501;state=done:id=kept\x1b\\");
+    screen.on_exit();
+    let final_states: Vec<_> = screen.program_status().into_iter().map(|s| (s.id, s.state)).collect();
+    assert_eq!(final_states, vec![(Some("kept".into()), ProgramState::Done)]);
   }
 }
