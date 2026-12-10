@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/boxide/boxide/compare/v0.1.5...v0.1.6) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** use node lts/* (npm 11+) for npm OIDC Trusted Publishing ([#27](https://github.com/boxide/boxide/issues/27)) ([f4dd00f](https://github.com/boxide/boxide/commit/f4dd00fd992b48c44954d7d49392be8669420b25))
+
 ## [0.1.5](https://github.com/boxide/boxide/compare/v0.1.4...v0.1.5) (2026-12-10)
 
 
