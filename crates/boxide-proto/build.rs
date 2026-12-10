@@ -2,7 +2,12 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-  let proto_root = manifest_dir.join("..").join("..").join("proto");
+  let local_proto = manifest_dir.join("proto");
+  let proto_root = if local_proto.join("rbep").exists() {
+    local_proto
+  } else {
+    manifest_dir.join("..").join("..").join("proto")
+  };
 
   let protos = [
     proto_root.join("rbep").join("v1").join("session.proto"),
