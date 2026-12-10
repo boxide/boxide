@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/boxide/boxide/compare/v0.1.4...v0.1.5) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** pass --output-dir ./artifacts --npm-dir ./npm to napi artifacts ([#25](https://github.com/boxide/boxide/issues/25)) ([be0496d](https://github.com/boxide/boxide/commit/be0496dde43f6d1c37f2192ab75e24e19b4c6a19))
+
 ## [0.1.4](https://github.com/boxide/boxide/compare/v0.1.3...v0.1.4) (2026-12-10)
 
 
