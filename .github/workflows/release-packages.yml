@@ -1,0 +1,159 @@
+# Publish npm packages (including cross-platform `@boxide/remote-fs-<target>`
+# napi-rs binaries via npm OIDC Trusted Publishing) and Rust crates to crates.io.
+name: Release packages
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref (tag or SHA) to publish
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Package group to publish
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - npm
+          - crates
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-napi:
+    name: Build N-API (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build N-API binary
+        working-directory: js/packages/remote-fs
+        run: >-
+          pnpm exec napi build --platform --release
+          --manifest-path ../../../crates/boxide-napi/Cargo.toml
+          --target ${{ matrix.target }}
+
+      - name: Upload N-API binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: napi-${{ matrix.target }}
+          path: js/packages/remote-fs/*.node
+          if-no-files-found: error
+
+  release-npm:
+    name: Release npm packages
+    needs: build-napi
+    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download N-API binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: napi-*
+          path: js/packages/remote-fs/artifacts
+          merge-multiple: false
+
+      - name: Prepare and publish N-API platform packages
+        working-directory: js/packages/remote-fs
+        run: |
+          pnpm exec napi create-npm-dirs
+          pnpm exec napi artifacts --output-dir ./npm
+          pnpm exec napi prepublish -t npm --no-gh-release
+
+      - name: Build JS packages
+        run: pnpm build
+
+      - name: Verify JS package contents
+        run: pnpm -r --filter "./js/packages/*" publish --access public --no-git-checks --dry-run
+
+      - name: Publish JS packages
+        run: pnpm -r --filter "./js/packages/*" publish --access public --no-git-checks
+
+  release-crates:
+    name: Publish crates.io packages
+    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'crates'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Publishes only versions missing from crates.io and waits out rate limits,
+      # so rerunning a failed release safely resumes.
+      - name: Publish Rust crates
+        run: scripts/publish-crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
