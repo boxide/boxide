@@ -2,7 +2,8 @@
 #   - Pushes to `main` open/update a single Release PR bumping `Cargo.toml`,
 #     `package.json`, `js/packages/*/package.json`, and `CHANGELOG.md` in lockstep.
 #   - Merging the Release PR cuts the `vX.Y.Z` tag, publishes the GitHub Release,
-#     and invokes `release-packages.yml` to publish npm + napi-rs + crates.io.
+#     and invokes `release-packages.yml` (npm + napi-rs) and `release-crates.yml`
+#     (crates.io) on that immutable tag.
 #
 # NOTICE(github-actions-pr): Configure `vars.RELEASE_PLEASE_APP_ID` and
 # `secrets.RELEASE_PLEASE_APP_PRIVATE_KEY` (falling back to `GITHUB_TOKEN`) so
@@ -44,11 +45,20 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
 
-  publish:
-    name: Publish packages
+  publish-npm:
+    name: Publish npm packages
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
     uses: ./.github/workflows/release-packages.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit
+
+  publish-crates:
+    name: Publish crates.io packages
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    uses: ./.github/workflows/release-crates.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
     secrets: inherit

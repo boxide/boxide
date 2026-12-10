@@ -1,5 +1,5 @@
 # Publish npm packages (including cross-platform `@boxide/remote-fs-<target>`
-# napi-rs binaries via npm OIDC Trusted Publishing) and Rust crates to crates.io.
+# napi-rs binaries via npm OIDC Trusted Publishing).
 #
 # Immutable release contract:
 #   - Every publish job checks out an immutable `refs/tags/vX.Y.Z` (or
@@ -12,7 +12,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: Immutable release tag to publish (e.g. v0.1.2)
+        description: Immutable release tag to publish (e.g. v0.1.3)
         required: true
         type: string
   push:
@@ -21,18 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing immutable release tag to publish (e.g. v0.1.2)
+        description: Existing immutable release tag to publish (e.g. v0.1.3)
         required: true
         type: string
-      packages:
-        description: Package group to publish
-        required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - npm
-          - crates
 
 permissions:
   contents: read
@@ -99,7 +90,6 @@ jobs:
   build-napi:
     name: Build N-API (${{ matrix.target }})
     needs: resolve
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -159,7 +149,6 @@ jobs:
     needs:
       - resolve
       - build-napi
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'npm'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -204,24 +193,3 @@ jobs:
 
       - name: Publish JS packages
         run: pnpm -r --filter "./js/packages/*" publish --access public --tag "${{ needs.resolve.outputs.npm_tag }}" --no-git-checks
-
-  release-crates:
-    name: Publish crates.io packages
-    needs: resolve
-    if: github.event_name != 'workflow_dispatch' || inputs.packages == 'all' || inputs.packages == 'crates'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.resolve.outputs.ref }}
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      # Publishes only versions missing from crates.io and waits out rate limits,
-      # so rerunning a failed release safely resumes.
-      - name: Publish Rust crates
-        run: scripts/publish-crates
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
