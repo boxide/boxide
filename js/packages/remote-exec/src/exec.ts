@@ -14,8 +14,8 @@ import {
   type StreamHandler,
 } from '@boxide/protocol-rbep';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
-
-const IS_WINDOWS = process.platform === 'win32';
+import { errorMessageFrom } from '@moeru/std';
+import { env as hostEnv, isWindows } from 'std-env';
 
 type OutputBody = MessageInitShape<typeof ExecOutputSchema>['body'];
 
@@ -58,7 +58,7 @@ export const execCapabilities = (pty: boolean): string[] => {
   const caps = ['exec'];
   if (pty) caps.push('exec.pty');
   // Children start in their own process group, which POSIX signals reach whole.
-  if (!IS_WINDOWS) caps.push('exec.pgroup', 'exec.signals.posix');
+  if (!isWindows) caps.push('exec.pgroup', 'exec.signals.posix');
   // TODO(executor-exec-hold): `exec.hold` (keeping a process and its output
   // across a dropped stream) is not implemented; a client asking for it is
   // not granted it. Revisit when a client reattaches after reconnects.
@@ -106,11 +106,11 @@ class ExecStream implements StreamHandler {
     }
     const env = start.clearEnv
       ? { ...start.env }
-      : { ...(process.env as Record<string, string>), ...start.env };
+      : { ...(hostEnv as Record<string, string>), ...start.env };
     const argv =
       start.argv.length > 0
         ? start.argv
-        : IS_WINDOWS
+        : isWindows
           ? [env.COMSPEC || env.ComSpec || 'cmd.exe']
           : [env.SHELL || '/bin/sh'];
     const [file, ...args] = argv;
@@ -130,7 +130,7 @@ class ExecStream implements StreamHandler {
       const code = (error as NodeJS.ErrnoException).code;
       this.context.close(
         code === 'ENOENT' || code === 'EACCES' ? StatusCode.NOT_FOUND : StatusCode.INTERNAL,
-        error instanceof Error ? error.message : String(error),
+        errorMessageFrom(error) ?? String(error),
       );
       return;
     }
@@ -156,13 +156,13 @@ class ExecStream implements StreamHandler {
     const options: SpawnOptions = {
       cwd,
       // A new process group, so a signal reaches the whole command (`exec.pgroup`).
-      detached: !IS_WINDOWS,
+      detached: !isWindows,
       env,
       stdio,
       windowsHide: true,
     };
     let child: ChildProcess;
-    if (IS_WINDOWS && /\.(cmd|bat)$/i.test(program)) {
+    if (isWindows && /\.(cmd|bat)$/i.test(program)) {
       const comspec = env.COMSPEC || env.ComSpec || 'cmd.exe';
       const cmdLine = buildCmdExeCommandLine(program, args);
       child = spawn(comspec, ['/d', '/s', '/c', cmdLine], {
@@ -329,7 +329,7 @@ class ExecStream implements StreamHandler {
   private signal(running: Running, name: string) {
     const pid = running.kind === 'pty' ? running.pty.pid : running.child.pid;
     if (!pid) return;
-    if (IS_WINDOWS) {
+    if (isWindows) {
       this.windowsSignal(running, name);
       return;
     }
@@ -421,11 +421,11 @@ const resolveProgram = async (
   cwd: string,
   searchPath: string,
 ): Promise<string | undefined> => {
-  if (file.includes('/') || (IS_WINDOWS && file.includes('\\'))) {
+  if (file.includes('/') || (isWindows && file.includes('\\'))) {
     return path.resolve(cwd, file);
   }
-  const extensions = IS_WINDOWS
-    ? ['', ...(process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').filter(Boolean)]
+  const extensions = isWindows
+    ? ['', ...(hostEnv.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').filter(Boolean)]
     : [''];
   for (const dir of searchPath.split(path.delimiter)) {
     if (!dir) continue;
@@ -434,7 +434,7 @@ const resolveProgram = async (
       try {
         const stat = await fsp.stat(candidate);
         if (!stat.isFile()) continue;
-        await fsp.access(candidate, IS_WINDOWS ? fsConstants.F_OK : fsConstants.X_OK);
+        await fsp.access(candidate, isWindows ? fsConstants.F_OK : fsConstants.X_OK);
         return candidate;
       } catch {
         // Not here.

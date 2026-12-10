@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 
+import { basename, join } from 'pathe';
+import { isWindows } from 'std-env';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -66,15 +67,15 @@ const createDuplexPair = (serverRoot: string, mirror?: MirrorOptions) => {
 
 describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   it('multiplexes forward exec with concurrent reverse fs mount, allowed reverse exec, and rejected disallowed reverse exec on one session', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-server-'));
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-client-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-server-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-client-'));
     try {
       const sampleContent = 'hello from mirrored local fs!\n';
-      writeFileSync(path.join(clientDir, 'greeting.txt'), sampleContent, 'utf8');
+      writeFileSync(join(clientDir, 'greeting.txt'), sampleContent, 'utf8');
 
       const { clientSession, serverSession } = createDuplexPair(serverDir, {
         exec: {
-          allowedCommands: [path.basename(process.execPath)],
+          allowedCommands: [basename(process.execPath)],
           cwd: clientDir,
         },
         fs: {
@@ -103,7 +104,7 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
 
       // 3. Concurrently, server reverse-opens ExecStart for an allowed command (even stream 4)
       const reverseAllowedProc = serverSession.exec(
-        [path.basename(process.execPath), '-e', 'process.stdout.write("reverse-exec-ok")'],
+        [basename(process.execPath), '-e', 'process.stdout.write("reverse-exec-ok")'],
         { noStdin: true },
       );
       expect(reverseAllowedProc.id).toBe(4);
@@ -186,12 +187,12 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('enforces readOnly on mirrored fs and rejects empty argv on mirrored exec', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-ro-server-'));
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-ro-client-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-ro-server-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-ro-client-'));
     try {
       const { clientSession, serverSession } = createDuplexPair(serverDir, {
         exec: {
-          allowedCommands: [path.basename(process.execPath)],
+          allowedCommands: [basename(process.execPath)],
         },
         fs: {
           allowedRoots: [clientDir],
@@ -222,7 +223,7 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('refuses reverse streams with UNSUPPORTED when ClientSession has no onStreamOpen handler', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-no-mirror-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-no-mirror-'));
     try {
       const { clientSession, serverSession } = createDuplexPair(serverDir);
       await clientSession.connect();
@@ -250,8 +251,8 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('rejects path-qualified commands like /tmp/evil/git and ./git when allowedCommands is configured', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-path-server-'));
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-path-client-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-path-server-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-path-client-'));
     try {
       const { clientSession, serverSession } = createDuplexPair(serverDir, {
         exec: {
@@ -280,12 +281,12 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('strips dangerous environment variables from remote exec while preserving safe variables', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-env-server-'));
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-env-client-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-env-server-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-env-client-'));
     try {
       const { clientSession, serverSession } = createDuplexPair(serverDir, {
         exec: {
-          allowedCommands: [path.basename(process.execPath)],
+          allowedCommands: [basename(process.execPath)],
           cwd: clientDir,
         },
         fs: {
@@ -296,7 +297,7 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
 
       const proc = serverSession.exec(
         [
-          path.basename(process.execPath),
+          basename(process.execPath),
           '-e',
           'process.stdout.write(JSON.stringify({ PATH: process.env.PATH, LD_PRELOAD: process.env.LD_PRELOAD, DYLD_INSERT_LIBRARIES: process.env.DYLD_INSERT_LIBRARIES, NODE_OPTIONS: process.env.NODE_OPTIONS, GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND, SAFE_VAR: process.env.SAFE_VAR }))',
         ],
@@ -331,12 +332,12 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('confines remote exec cwd to allowed roots and rejects /etc', async () => {
-    const serverDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-cwd-server-'));
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-cwd-client-'));
+    const serverDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-cwd-server-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-cwd-client-'));
     try {
       const { clientSession, serverSession } = createDuplexPair(serverDir, {
         exec: {
-          allowedCommands: [path.basename(process.execPath)],
+          allowedCommands: [basename(process.execPath)],
           cwd: clientDir,
         },
         fs: {
@@ -345,9 +346,9 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
       });
       await clientSession.connect();
 
-      const outsideCwd = process.platform === 'win32' ? os.homedir() : '/etc';
+      const outsideCwd = isWindows ? os.homedir() : '/etc';
       const escapedProc = serverSession.exec(
-        [path.basename(process.execPath), '-e', 'process.stdout.write(process.cwd())'],
+        [basename(process.execPath), '-e', 'process.stdout.write(process.cwd())'],
         { cwd: outsideCwd, noStdin: true },
       );
       await expect(escapedProc.exited).rejects.toBeInstanceOf(Refusal);
@@ -356,7 +357,7 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
       });
 
       const allowedProc = serverSession.exec(
-        [path.basename(process.execPath), '-e', 'process.stdout.write("cwd-ok")'],
+        [basename(process.execPath), '-e', 'process.stdout.write("cwd-ok")'],
         { cwd: clientDir, noStdin: true },
       );
       expect(await collectStream(allowedProc.stdout)).toBe('cwd-ok');
@@ -370,9 +371,9 @@ describe('Bidirectional RBEP StreamOpen & MirrorHost', () => {
   });
 
   it('allows reverse FsMount against an exec-only server whose Welcome does not grant fs', async () => {
-    const clientDir = mkdtempSync(path.join(os.tmpdir(), 'rbep-mirror-execonly-client-'));
+    const clientDir = mkdtempSync(join(os.tmpdir(), 'rbep-mirror-execonly-client-'));
     try {
-      writeFileSync(path.join(clientDir, 'hello.txt'), 'from-client-fs', 'utf8');
+      writeFileSync(join(clientDir, 'hello.txt'), 'from-client-fs', 'utf8');
       const token = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
 
       // Exec-only server: only grants 'exec' in Welcome (no 'fs' capability).

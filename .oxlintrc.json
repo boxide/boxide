@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": ["**/dist/**", "**/gen/**", "**/generated/**"],
+  "ignorePatterns": ["**/dist/**", "**/gen/**", "**/generated/**", "**/binding.cjs", "**/binding.d.ts"],
   "plugins": ["typescript", "unicorn", "oxc", "import"],
   "rules": {}
 }

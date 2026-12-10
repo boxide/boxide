@@ -12,16 +12,26 @@ import {
   FsFileType,
   FsLockMode,
   type FsMount,
+  FsMountedSchema,
   type FsRequest,
+  FsRequestSchema,
   FsResponseSchema,
   Refusal,
   StatusCode,
   type StreamContext,
   type StreamHandler,
 } from '@boxide/protocol-rbep';
-import { create, type MessageInitShape } from '@bufbuild/protobuf';
+import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
+import { errorMessageFrom } from '@moeru/std';
+import { uniq } from 'es-toolkit';
+import { isLinux, isWindows } from 'std-env';
 
 import { Errno, errnoOf, FsFailure } from './errno';
+import {
+  type NativeBoxideAddon,
+  type NativeHostFs,
+  tryLoadNativeAddonSync,
+} from './native';
 
 type Response = MessageInitShape<typeof FsResponseSchema>['body'];
 
@@ -31,9 +41,19 @@ const ATTR_VALID_MS = 1000;
 const FRAME_OVERHEAD = 4096;
 const SEP = Buffer.from(path.sep);
 
-const IS_WINDOWS = process.platform === 'win32';
-
 export interface FsHostOptions {
+  /** Optional path rules to hide from lookup, directory listing, and tree prefetch (native addon). */
+  exclude?: string[];
+  /**
+   * Controls native `boxide-napi` (`NativeHostFs`) acceleration:
+   * - `true` / omitted (default): automatically loads the native addon if
+   *   available, falling back cleanly to pure-JS `FsHost` otherwise.
+   * - `false`: forces the pure-JS `FsHost` implementation.
+   * - `NativeBoxideAddon`: uses the supplied native addon instance.
+   */
+  native?: boolean | NativeBoxideAddon;
+  /** Optional path rules under which mutating operations fail with `EROFS` (native addon). */
+  readOnlyPaths?: string[];
   /** Decides which roots the server serves; returns the host path or throws a `Refusal`. */
   resolveRoot: (root: Uint8Array, readOnly: boolean) => string;
   /** How long a dropped mount stays resumable (`fs.resume`); 0 disables it. */
@@ -82,7 +102,7 @@ export const createRootResolver = (
  * the directory (safe on read-only mounts).
  */
 export const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Promise<boolean> => {
-  if (IS_WINDOWS) return false;
+  if (isWindows) return false;
   const base = path.basename(dir);
   const flipped = [...base]
     .map((ch) => {
@@ -100,13 +120,13 @@ export const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Pr
       return true;
     }
   }
-  return process.platform === 'linux';
+  return isLinux;
 };
 
 /** The file capabilities this implementation can grant on this host (spec §7). */
 export const fsCapabilities = (): string[] => {
   const caps = ['fs', 'fs.write', 'fs.prefetch-tree', 'fs.resume'];
-  if (!IS_WINDOWS) {
+  if (!isWindows) {
     // NOTICE: Node's `fs` has no openat2/O_PATH, so confinement is by path
     // and no-follow opens only; `fs.strict-root` is never granted (spec §6.2).
     caps.push(
@@ -126,6 +146,62 @@ export const fsCapabilities = (): string[] => {
   // `fs` does not expose; revisit with a native helper.
   return caps;
 };
+
+function nativeFsCapabilities(addon: NativeBoxideAddon): string[] {
+  const probed = addon.fsCapabilities(null);
+  return uniq([
+    'fs',
+    'fs.write',
+    'fs.resume',
+    ...probed.rbepCapabilities,
+    ...(isWindows
+      ? []
+      : [
+          'fs.mode-bits',
+          'fs.unlink-open',
+          'fs.symlink-dangling',
+          // Session-level capability so mounts on case-sensitive volumes can advertise it;
+          // per-mount FsMounted.capabilities reports the mount's actual case sensitivity.
+          'fs.case-sensitive',
+        ]),
+  ]);
+}
+
+function requiredCapabilityFor(request: FsRequest): string | undefined {
+  switch (request.body.case) {
+    case 'symlink':
+    case 'readlink': {
+      return 'fs.symlink';
+    }
+    case 'link': {
+      return 'fs.link';
+    }
+    case 'prefetchTree': {
+      return 'fs.prefetch-tree';
+    }
+    case 'watchControl': {
+      return 'fs.watch';
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+class NativeMount {
+  readonly token = randomBytes(16);
+  expiry?: NodeJS.Timeout;
+
+  constructor(
+    readonly native: NativeHostFs,
+    readonly readOnly: boolean,
+    readonly lockMode: string,
+  ) {}
+
+  close() {
+    this.native.stopWatch();
+  }
+}
 
 interface Node {
   ino: bigint;
@@ -231,9 +307,23 @@ class Mount {
 
 /** File streams for one server: mounts, including those kept for `fs.resume`. */
 export class FsHost {
+  private readonly addon?: NativeBoxideAddon;
   private readonly resumable = new Map<string, Mount>();
+  private readonly resumableNative = new Map<string, NativeMount>();
+  readonly capabilities: string[];
+  readonly isNative: boolean;
 
-  constructor(private readonly options: FsHostOptions) {}
+  constructor(private readonly options: FsHostOptions) {
+    if (options?.native === false) {
+      this.addon = undefined;
+    } else if (options?.native && typeof options.native === 'object') {
+      this.addon = options.native;
+    } else {
+      this.addon = tryLoadNativeAddonSync();
+    }
+    this.isNative = this.addon !== undefined;
+    this.capabilities = this.addon ? nativeFsCapabilities(this.addon) : fsCapabilities();
+  }
 
   open(mount: FsMount, context: StreamContext): StreamHandler {
     if (!context.granted.has('fs')) throw new Refusal(StatusCode.UNSUPPORTED, 'fs was not granted');
@@ -241,9 +331,54 @@ export class FsHost {
     if (writable && !context.granted.has('fs.write')) {
       throw new Refusal(StatusCode.PERMISSION, 'fs.write was not granted');
     }
+    if (this.addon) {
+      const stream = new NativeFsStream(this, this.addon, context);
+      void stream.mount(mount);
+      return stream;
+    }
     const stream = new FsStream(this, context);
     void stream.mount(mount);
     return stream;
+  }
+
+  attachNative(
+    addon: NativeBoxideAddon,
+    mount: FsMount,
+    context: StreamContext,
+  ): { mount: NativeMount; resumed: boolean } {
+    if (mount.resume.length > 0 && context.granted.has('fs.resume')) {
+      const key = Buffer.from(mount.resume).toString('hex');
+      const kept = this.resumableNative.get(key);
+      if (kept) {
+        this.resumableNative.delete(key);
+        clearTimeout(kept.expiry);
+        return { mount: kept, resumed: true };
+      }
+    }
+    const hostRoot = this.options.resolveRoot(mount.root, mount.readOnly);
+    const lockMode = mount.lockMode === FsLockMode.REMOTE ? 'remote' : 'local';
+    const native = addon.NativeHostFs.open(hostRoot, {
+      exclude: this.options.exclude,
+      lockMode,
+      readOnly: mount.readOnly,
+      readOnlyPaths: this.options.readOnlyPaths,
+    });
+    return { mount: new NativeMount(native, mount.readOnly, lockMode), resumed: false };
+  }
+
+  detachNative(mount: NativeMount, resumable: boolean) {
+    mount.native.stopWatch();
+    if (!resumable || this.options.resumeMs <= 0) {
+      mount.close();
+      return;
+    }
+    const key = mount.token.toString('hex');
+    this.resumableNative.set(key, mount);
+    mount.expiry = setTimeout(() => {
+      this.resumableNative.delete(key);
+      mount.close();
+    }, this.options.resumeMs);
+    mount.expiry.unref?.();
   }
 
   async attach(
@@ -282,6 +417,150 @@ export class FsHost {
 
   get resumeMs() {
     return this.options.resumeMs;
+  }
+}
+
+class NativeFsStream implements StreamHandler {
+  private current?: NativeMount;
+  private readonly queued: FsRequest[] = [];
+  private ended = false;
+
+  constructor(
+    private readonly host: FsHost,
+    private readonly addon: NativeBoxideAddon,
+    private readonly context: StreamContext,
+  ) {}
+
+  private get maxIo() {
+    return Math.min(this.context.peerFrameLimit, this.context.ownFrameLimit) - FRAME_OVERHEAD;
+  }
+
+  async mount(request: FsMount) {
+    try {
+      const { mount, resumed } = this.host.attachNative(this.addon, request, this.context);
+      if (this.ended) {
+        this.host.detachNative(mount, this.context.granted.has('fs.resume'));
+        return;
+      }
+      this.current = mount;
+
+      const wantsWatch = !mount.readOnly && this.context.granted.has('fs.watch');
+      const watching = wantsWatch ? await mount.native.startWatch() : false;
+      if (this.ended) {
+        this.host.detachNative(mount, this.context.granted.has('fs.resume'));
+        this.current = undefined;
+        return;
+      }
+
+      const reply = fromBinary(FsMountedSchema, mount.native.mountedReply(mount.lockMode));
+      const capabilities = reply.capabilities.filter((c) => this.context.granted.has(c));
+      const canResume = this.context.granted.has('fs.resume') && this.host.resumeMs > 0;
+      if (canResume && !capabilities.includes('fs.resume')) {
+        capabilities.push('fs.resume');
+      }
+
+      await this.respond(0n, {
+        case: 'mounted',
+        value: {
+          capabilities,
+          generation: reply.generation,
+          lockMode: reply.lockMode,
+          maxIoBytes: Math.min(reply.maxIoBytes || this.maxIo, this.maxIo),
+          readOnly: reply.readOnly,
+          resume: canResume ? mount.token : new Uint8Array(),
+          resumeMs: canResume ? this.host.resumeMs : 0,
+          resumed,
+          root: reply.root,
+        },
+      });
+
+      if (watching && !this.ended) {
+        void this.pumpWatch(mount.native);
+      }
+      for (const req of this.queued.splice(0)) void this.serve(req);
+    } catch (error) {
+      this.context.close(
+        error instanceof Refusal ? error.code : StatusCode.NOT_FOUND,
+        errorMessageFrom(error) ?? String(error),
+      );
+    }
+  }
+
+  frame(frame: Frame) {
+    if (frame.body.case !== 'fsRequest') {
+      this.context.close(
+        StatusCode.INVALID,
+        `unexpected ${frame.body.case ?? 'empty'} frame on a file stream`,
+      );
+      return;
+    }
+    if (!this.current) {
+      this.queued.push(frame.body.value);
+      return;
+    }
+    void this.serve(frame.body.value);
+  }
+
+  closed() {
+    this.ended = true;
+    if (this.current) {
+      this.host.detachNative(this.current, this.context.granted.has('fs.resume'));
+    }
+    this.current = undefined;
+  }
+
+  private async respond(id: bigint, body: Response) {
+    try {
+      await this.context.send({
+        case: 'fsResponse',
+        value: create(FsResponseSchema, { body, id }),
+      });
+    } catch {
+      // The stream or the session ended while the response waited for credit.
+    }
+  }
+
+  private async pumpWatch(native: NativeHostFs) {
+    try {
+      while (!this.ended) {
+        const bytes = await native.nextWatchEvent();
+        if (!bytes || this.ended) break;
+        const response = fromBinary(FsResponseSchema, bytes);
+        await this.context.send({ case: 'fsResponse', value: response });
+      }
+    } catch {
+      // The stream or the session ended while forwarding watch events.
+    }
+  }
+
+  private async serve(request: FsRequest) {
+    const mount = this.current;
+    if (!mount) return;
+    const requiredCap = requiredCapabilityFor(request);
+    if (requiredCap && !this.context.granted.has(requiredCap)) {
+      await this.respond(request.id, {
+        case: 'error',
+        value: { errno: Errno.ENOSYS, message: `${requiredCap} was not granted` },
+      });
+      return;
+    }
+    try {
+      const reqBytes = Buffer.from(toBinary(FsRequestSchema, request));
+      const respBytes = await mount.native.handleRequest(reqBytes);
+      // `forget` has no reply.
+      if (request.body.case === 'forget') return;
+      const response = fromBinary(FsResponseSchema, respBytes);
+      await this.context.send({ case: 'fsResponse', value: response });
+    } catch (error) {
+      if (request.body.case === 'forget') return;
+      await this.respond(request.id, {
+        case: 'error',
+        value: {
+          errno: errnoOf(error),
+          message: errorMessageFrom(error) ?? String(error),
+        },
+      });
+    }
   }
 }
 
@@ -336,7 +615,7 @@ class FsStream implements StreamHandler {
     } catch (error) {
       this.context.close(
         error instanceof Refusal ? error.code : StatusCode.NOT_FOUND,
-        error instanceof Error ? error.message : String(error),
+        errorMessageFrom(error) ?? String(error),
       );
     }
   }
@@ -384,7 +663,7 @@ class FsStream implements StreamHandler {
         case: 'error',
         value: {
           errno: errnoOf(error),
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessageFrom(error) ?? String(error),
         },
       };
     }
@@ -722,7 +1001,7 @@ const childPath = async (mount: Mount, parent: bigint, name: Uint8Array): Promis
     bytes.length === 0 ||
     bytes.includes(0) ||
     bytes.includes(0x2f) ||
-    (IS_WINDOWS && bytes.includes(0x5c)) ||
+    (isWindows && bytes.includes(0x5c)) ||
     bytes.equals(Buffer.from('.')) ||
     bytes.equals(Buffer.from('..'))
   ) {
@@ -795,7 +1074,7 @@ const hostOpenFlags = (linux: number, writeback: boolean): number => {
   if (linux & LINUX.O_EXCL) flags |= constants.O_EXCL;
   if (linux & LINUX.O_APPEND && !writeback) flags |= constants.O_APPEND;
   // The last component is never followed (spec §6.2: confinement).
-  if (!IS_WINDOWS) flags |= constants.O_NOFOLLOW;
+  if (!isWindows) flags |= constants.O_NOFOLLOW;
   return flags;
 };
 

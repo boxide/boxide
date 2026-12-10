@@ -1,45 +1,52 @@
-export interface NativeFsCapabilities {
-  caseSensitive: boolean;
-  compound: boolean;
-  hardLink: boolean;
-  locks: boolean;
-  ownership: boolean;
-  prefetchTree: boolean;
-  rbepCapabilities: string[];
-  renameReplaceOpen: boolean;
-  symlink: boolean;
-  watch: boolean;
-}
+import { createRequire } from 'node:module';
 
-export interface NativeHostFsOptions {
-  allowedRoots?: string[];
-  exclude?: string[];
-  lockMode?: string;
-  readOnly?: boolean;
-  readOnlyPaths?: string[];
-}
+import type * as Binding from './binding';
 
-export interface NativeHostFs {
-  capabilities: () => NativeFsCapabilities;
-  handleRequest: (requestBytes: Buffer) => Promise<Buffer>;
-  handleRequestSync: (requestBytes: Buffer) => Buffer;
-  isCaseSensitive: () => boolean;
-  isReadOnly: () => boolean;
-  mountedReply: (lockMode?: string | null) => Buffer;
-  root: () => string;
-}
-
-export interface NativeHostFsStatic {
-  open: (root: string, options?: NativeHostFsOptions | null) => NativeHostFs;
-}
-
+export type NativeFsCapabilities = Binding.JsFsCapabilities;
+export type NativeHostFsOptions = Binding.NativeHostFsOptions;
+export type NativeHostFs = Binding.NativeHostFs;
+export type NativeHostFsStatic = Pick<typeof Binding.NativeHostFs, 'open'>;
 export type NativeHostFsConstructor = NativeHostFsStatic;
-
-export interface NativeBoxideAddon {
+export type NativeBoxideAddon = Pick<
+  typeof Binding,
+  'fsCapabilities' | 'isPathCaseSensitive' | 'resolveRoot'
+> & {
   NativeHostFs: NativeHostFsStatic;
-  fsCapabilities: (dir?: string | null) => NativeFsCapabilities;
-  isPathCaseSensitive: (dir: string) => boolean;
-  resolveRoot: (allowedRoots: string[], requested: string) => string;
+};
+
+const nativeRequire = createRequire(import.meta.url);
+
+let cachedAddon: NativeBoxideAddon | null | undefined;
+
+/**
+ * Synchronously loads the platform-specific `@boxide/remote-fs` napi-rs native
+ * addon via the auto-generated NAPI-RS `binding.cjs` loader.
+ */
+export function loadNativeAddonSync(): NativeBoxideAddon {
+  if (cachedAddon) return cachedAddon;
+
+  try {
+    const loaded = nativeRequire('./binding.cjs') as NativeBoxideAddon;
+    cachedAddon = loaded;
+    return loaded;
+  } catch (err) {
+    cachedAddon = null;
+    throw err;
+  }
+}
+
+/**
+ * Attempts to synchronously load the platform-specific `@boxide/remote-fs`
+ * native addon, returning `undefined` if no binary is installed for this
+ * platform.
+ */
+export function tryLoadNativeAddonSync(): NativeBoxideAddon | undefined {
+  if (cachedAddon !== undefined) return cachedAddon ?? undefined;
+  try {
+    return loadNativeAddonSync();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -49,27 +56,5 @@ export interface NativeBoxideAddon {
  * platform.
  */
 export async function loadNativeAddon(): Promise<NativeBoxideAddon> {
-  const key = `${process.platform}-${process.arch}`;
-  const candidates: Record<string, string[]> = {
-    'darwin-arm64': ['@boxide/remote-fs-darwin-arm64'],
-    'darwin-x64': ['@boxide/remote-fs-darwin-x64'],
-    'linux-arm64': ['@boxide/remote-fs-linux-arm64-gnu', '@boxide/remote-fs-linux-arm64-musl'],
-    'linux-x64': ['@boxide/remote-fs-linux-x64-gnu', '@boxide/remote-fs-linux-x64-musl'],
-    'win32-arm64': ['@boxide/remote-fs-win32-arm64-msvc'],
-    'win32-x64': ['@boxide/remote-fs-win32-x64-msvc'],
-  };
-  const packages = candidates[key] ?? [];
-  const errors: string[] = [];
-  for (const pkg of packages) {
-    try {
-      return (await import(pkg)) as NativeBoxideAddon;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${pkg}: ${msg}`);
-    }
-  }
-  throw new Error(
-    `No prebuilt @boxide/remote-fs native addon loaded for ${key}` +
-      (errors.length > 0 ? ` (${errors.join('; ')})` : ''),
-  );
+  return loadNativeAddonSync();
 }

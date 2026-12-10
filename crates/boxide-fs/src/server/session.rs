@@ -45,7 +45,7 @@ impl HostFs {
     if outbound
       .send(v1::FsResponse {
         id: 0,
-        body: Some(v1::fs_response::Body::Mounted(fs.mounted_reply_with_watch(watch_supported))),
+        body: Some(v1::fs_response::Body::Mounted(fs.mounted_reply_with_watch(fs.lock_mode(), watch_supported))),
       })
       .await
       .is_err()

@@ -1,7 +1,9 @@
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 
+import { delay } from 'es-toolkit';
+import { join, parse } from 'pathe';
+import { isWindows } from 'std-env';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -12,8 +14,6 @@ import {
   signalToExitCode,
   StatusCode,
 } from '../index';
-
-const IS_WINDOWS = process.platform === 'win32';
 
 const createPair = (tmp: string) => {
   const token = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
@@ -60,7 +60,7 @@ const createPair = (tmp: string) => {
 
 describe('ClientSession and hardening', () => {
   it('runs a command over the WebSocket message binding with stdin and exit code', async () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), 'rbep-client-'));
+    const tmp = mkdtempSync(join(os.tmpdir(), 'rbep-client-'));
     try {
       const { clientSession, isClientEnded, isServerEnded } = createPair(tmp);
       const welcome = await clientSession.connect();
@@ -109,7 +109,7 @@ describe('ClientSession and hardening', () => {
   });
 
   it('splits oversized stdin and ensures stdinEof never overtakes credit-blocked stdin', async () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), 'rbep-stdin-order-'));
+    const tmp = mkdtempSync(join(os.tmpdir(), 'rbep-stdin-order-'));
     try {
       const { clientSession } = createPair(tmp);
       await clientSession.connect();
@@ -161,7 +161,7 @@ describe('ClientSession and hardening', () => {
   });
 
   it('preserves strict order and defers credit replenishment for async onOutput', async () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), 'rbep-async-out-'));
+    const tmp = mkdtempSync(join(os.tmpdir(), 'rbep-async-out-'));
     try {
       const { clientSession } = createPair(tmp);
       await clientSession.connect();
@@ -187,7 +187,7 @@ describe('ClientSession and hardening', () => {
               resolve();
             },
             onOutput: async (out) => {
-              await new Promise((r) => setTimeout(r, 10));
+              await delay(10);
               if (out.body.case === 'stdout') {
                 expect(closed).toBe(false);
                 chunks.push(Buffer.from(out.body.value).toString());
@@ -206,7 +206,7 @@ describe('ClientSession and hardening', () => {
   });
 
   it('supports interactive programmatic stdio via client.exec() Web Streams', async () => {
-    const tmp = mkdtempSync(path.join(os.tmpdir(), 'rbep-exec-proc-'));
+    const tmp = mkdtempSync(join(os.tmpdir(), 'rbep-exec-proc-'));
     try {
       const { clientSession } = createPair(tmp);
       await clientSession.connect();
@@ -277,11 +277,11 @@ describe('ClientSession and hardening', () => {
     expect(signalToExitCode('')).toBe(128);
   });
 
-  it.skipIf(IS_WINDOWS)('rejects symlink escapes in createRootResolver', () => {
-    const allowed = mkdtempSync(path.join(os.tmpdir(), 'rbep-allowed-'));
-    const outside = mkdtempSync(path.join(os.tmpdir(), 'rbep-outside-'));
+  it.skipIf(isWindows)('rejects symlink escapes in createRootResolver', () => {
+    const allowed = mkdtempSync(join(os.tmpdir(), 'rbep-allowed-'));
+    const outside = mkdtempSync(join(os.tmpdir(), 'rbep-outside-'));
     try {
-      const link = path.join(allowed, 'escape');
+      const link = join(allowed, 'escape');
       symlinkSync(outside, link);
       const resolveRoot = createRootResolver([allowed]);
 
@@ -303,7 +303,7 @@ describe('ClientSession and hardening', () => {
       expect((error as Refusal).code).toBe(StatusCode.PERMISSION);
     }
 
-    const fsRoot = path.parse(os.tmpdir()).root;
+    const fsRoot = parse(os.tmpdir()).root;
     const rootResolver = createRootResolver([fsRoot]);
     expect(rootResolver(Buffer.from(os.tmpdir()))).toBe(realpathSync(os.tmpdir()));
   });

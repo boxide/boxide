@@ -1,4 +1,5 @@
 import { create, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
+import { errorMessageFrom, toError } from '@moeru/std';
 
 import {
   type ExecInputSchema,
@@ -20,7 +21,7 @@ import {
   StatusCode,
   type StreamOpen,
 } from './generated/rbep/v1/session_pb';
-import { encodeFrameBatches, FrameDecoder, frameLimit, WireError } from './wire';
+import { encodeFrameBatches, FrameDecoder, frameLimit } from './wire';
 
 export const PROTOCOL_MAJOR = 1;
 export const PROTOCOL_MINOR = 0;
@@ -206,7 +207,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
     try {
       frames = decode();
     } catch (error) {
-      this.finish(StatusCode.INVALID, error instanceof WireError ? error.message : String(error));
+      this.finish(StatusCode.INVALID, errorMessageFrom(error) ?? String(error));
       return;
     }
     for (const frame of frames) {
@@ -214,7 +215,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
       try {
         this.dispatch(frame);
       } catch (error) {
-        this.finish(StatusCode.INTERNAL, error instanceof Error ? error.message : String(error));
+        this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
       }
     }
   }
@@ -422,7 +423,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
         this.coreOptions.write(batch);
       }
     } catch (error) {
-      this.finish(StatusCode.INTERNAL, error instanceof Error ? error.message : String(error));
+      this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
     }
   }
 
@@ -541,10 +542,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
             result = handlers.onOutput(output);
           } catch (error) {
             if (bytes > 0) this.releaseCredit(id, bytes);
-            this.finish(
-              StatusCode.INTERNAL,
-              error instanceof Error ? error.message : String(error),
-            );
+            this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
             return;
           }
           if (result && typeof (result as PromiseLike<void>).then === 'function') {
@@ -554,10 +552,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
               },
               (error) => {
                 if (bytes > 0) this.releaseCredit(id, bytes);
-                this.finish(
-                  StatusCode.INTERNAL,
-                  error instanceof Error ? error.message : String(error),
-                );
+                this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
               },
             );
           }
@@ -710,10 +705,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
             result = onResponse(response);
           } catch (error) {
             if (bytes > 0) this.releaseCredit(id, bytes);
-            this.finish(
-              StatusCode.INTERNAL,
-              error instanceof Error ? error.message : String(error),
-            );
+            this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
             return;
           }
           if (result && typeof (result as PromiseLike<void>).then === 'function') {
@@ -723,10 +715,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
               },
               (error) => {
                 if (bytes > 0) this.releaseCredit(id, bytes);
-                this.finish(
-                  StatusCode.INTERNAL,
-                  error instanceof Error ? error.message : String(error),
-                );
+                this.finish(StatusCode.INTERNAL, errorMessageFrom(error) ?? String(error));
               },
             );
           }
@@ -795,7 +784,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
           pendingRequests.set(reqId, { reject, resolve });
           void sendRequest({ body, id: reqId }).catch((error: unknown) => {
             if (pendingRequests.delete(reqId)) {
-              reject(error instanceof Error ? error : new Error(String(error)));
+              reject(toError(error));
             }
           });
         });

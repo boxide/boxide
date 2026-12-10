@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
-import path from 'node:path';
 
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { delay } from 'es-toolkit';
+import { join } from 'pathe';
+import { isWindows } from 'std-env';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -16,27 +18,42 @@ import {
   FsEventKind,
   FsEventSchema,
   FsFileType,
+  FsLockMode,
+  FsMountedSchema,
   FsRequestSchema,
   FsResponseSchema,
   FsWatchControlSchema,
+  type NativeBoxideAddon,
+  type NativeHostFs,
+  type NativeHostFsOptions,
   type PtyModule,
   StatusCode,
+  tryLoadNativeAddonSync,
 } from '../index';
 import { TestClient } from './client';
 
-const IS_WINDOWS = process.platform === 'win32';
+const NATIVE_ADDON = tryLoadNativeAddonSync();
 
 let root: string;
-const server = (opts?: { loadPty?: () => Promise<PtyModule> }) =>
+const server = (opts?: {
+  exclude?: string[];
+  loadPty?: () => Promise<PtyModule>;
+  native?: boolean | NativeBoxideAddon;
+}) =>
   new ExecutorServer({
     checkToken: (token) => token.length === 1 && token[0] === 1,
     exec: { loadPty: opts?.loadPty, termGraceMs: 100 },
-    fs: { resolveRoot: (bytes) => path.join(root, Buffer.from(bytes).toString()), resumeMs: 5000 },
+    fs: {
+      exclude: opts?.exclude,
+      native: opts?.native ?? false,
+      resolveRoot: (bytes) => join(root, Buffer.from(bytes).toString()),
+      resumeMs: 5000,
+    },
     implementation: { name: 'test-server', version: '0' },
   });
 
 beforeEach(async () => {
-  root = await mkdtemp(path.join(os.tmpdir(), 'executor-'));
+  root = await mkdtemp(join(os.tmpdir(), 'executor-'));
 });
 afterEach(async () => {
   await rm(root, { force: true, recursive: true });
@@ -143,7 +160,7 @@ describe('exec', () => {
     expect(client.output(id)).toContain('default-shell-ok');
   });
 
-  it.skipIf(IS_WINDOWS)('reports a signal only when one ended the process', async () => {
+  it.skipIf(isWindows)('reports a signal only when one ended the process', async () => {
     const client = new TestClient(server());
     await client.hello(['exec', 'exec.signals.posix', 'exec.pgroup']);
     const id = client.open({
@@ -174,8 +191,8 @@ describe('exec', () => {
     });
   });
 
-  it.runIf(IS_WINDOWS)('executes .cmd shims via cmd.exe on Windows', async () => {
-    const shimPath = path.join(root, 'echo-args.cmd');
+  it.runIf(isWindows)('executes .cmd shims via cmd.exe on Windows', async () => {
+    const shimPath = join(root, 'echo-args.cmd');
     await writeFile(shimPath, '@echo off\r\necho arg1=%~1 arg2=%~2\r\n');
     const client = new TestClient(server());
     await client.hello(['exec']);
@@ -231,7 +248,7 @@ describe('exec', () => {
       },
     });
     // Wait a tick for start() to reach await loadPty(), then close the stream.
-    await new Promise((r) => setTimeout(r, 20));
+    await delay(20);
     client.send(id, { case: 'close', value: { code: StatusCode.CANCELLED, message: 'cancelled' } });
     resolvePty({
       spawn: () => {
@@ -239,7 +256,7 @@ describe('exec', () => {
         throw new Error('should not be called');
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await delay(30);
     expect(spawnCalled).toBe(false);
   });
 
@@ -265,7 +282,7 @@ describe('exec', () => {
       id,
       (f) => f.body.case === 'execOutput' && f.body.value.body.case === 'stdout',
     );
-    await new Promise((r) => setTimeout(r, 300));
+    await delay(300);
     const sent = () => client.outputByteLength(id);
     // The session window is twice the client's frame limit (1 MiB).
     expect(sent()).toBeLessThanOrEqual(2 * 1024 * 1024);
@@ -300,7 +317,7 @@ describe('fs', () => {
   };
 
   it('looks up, reads and writes files by inode', async () => {
-    await writeFile(path.join(root, 'a.txt'), 'hello world');
+    await writeFile(join(root, 'a.txt'), 'hello world');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.write']);
     const { id, mounted } = await mount(client);
@@ -326,7 +343,7 @@ describe('fs', () => {
       value: { data: Buffer.from('WORLD'), fh, ino, offset: 6n },
     });
     await client.fs(id, { case: 'release', value: { fh, ino } });
-    expect(await readFile(path.join(root, 'a.txt'), 'utf8')).toBe('hello WORLD');
+    expect(await readFile(join(root, 'a.txt'), 'utf8')).toBe('hello WORLD');
 
     const again = await client.fs(id, { case: 'release', value: { fh, ino } });
     expect(again.case === 'error' && again.value.errno).toBe(Errno.EBADF);
@@ -346,8 +363,8 @@ describe('fs', () => {
     expect(mounted.maxIoBytes).toBeLessThan(1024 * 1024);
   });
 
-  it.skipIf(IS_WINDOWS)('gives two names of one file the same inode', async () => {
-    await writeFile(path.join(root, 'a'), 'x');
+  it.skipIf(isWindows)('gives two names of one file the same inode', async () => {
+    await writeFile(join(root, 'a'), 'x');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.write', 'fs.link']);
     const { id } = await mount(client);
@@ -388,8 +405,8 @@ describe('fs', () => {
   });
 
   it('pages a listing and continues a prefetch from what it did not reach', async () => {
-    for (const d of ['x', 'x/y', 'x/y/z']) await mkdir(path.join(root, d));
-    for (let i = 0; i < 10; i += 1) await writeFile(path.join(root, `f${i}`), '');
+    for (const d of ['x', 'x/y', 'x/y/z']) await mkdir(join(root, d));
+    for (let i = 0; i < 10; i += 1) await writeFile(join(root, `f${i}`), '');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.prefetch-tree']);
     const { id } = await mount(client, undefined, true);
@@ -414,7 +431,7 @@ describe('fs', () => {
   });
 
   it('resumes a mount with its inodes and handles after the session drops', async () => {
-    await writeFile(path.join(root, 'a'), 'kept');
+    await writeFile(join(root, 'a'), 'kept');
     const shared = server();
     const first = new TestClient(shared);
     await first.hello(['fs', 'fs.write', 'fs.resume']);
@@ -531,5 +548,397 @@ describe('fs', () => {
         expect(second.kind).toBe(FsEventKind.OVERFLOW);
       }
     }
+  });
+});
+
+describe('fs (native wiring)', () => {
+  const createStubAddon = () => {
+    const opened: { options?: NativeHostFsOptions | null; root: string }[] = [];
+    let stopCount = 0;
+    let pushEvent!: (batchBytes: Buffer | null) => void;
+    const queue: (Buffer | null)[] = [];
+    let waiter: ((value: Buffer | null) => void) | undefined;
+
+    const enqueue = (value: Buffer | null) => {
+      if (waiter) {
+        const resolve = waiter;
+        waiter = undefined;
+        resolve(value);
+      } else {
+        queue.push(value);
+      }
+    };
+    pushEvent = enqueue;
+
+    const caps = {
+      caseSensitive: true,
+      compound: true,
+      hardLink: true,
+      locks: true,
+      ownership: false,
+      prefetchTree: true,
+      rbepCapabilities: [
+        'fs.case-sensitive',
+        'fs.symlink',
+        'fs.link',
+        'fs.rename-replace-open',
+        'fs.locks',
+        'fs.compound',
+        'fs.prefetch-tree',
+        'fs.watch',
+      ],
+      renameReplaceOpen: true,
+      symlink: true,
+      watch: true,
+    };
+
+    const addon: NativeBoxideAddon = {
+      NativeHostFs: {
+        open(mountRoot: string, options?: NativeHostFsOptions | null): NativeHostFs {
+          opened.push({ options, root: mountRoot });
+          const readOnly = Boolean(options?.readOnly);
+          let watching = false;
+
+          const instance: NativeHostFs = {
+            capabilities: () => ({ ...caps, watch: watching }),
+            handleRequest: async (requestBytes: Buffer) => {
+              const req = fromBinary(FsRequestSchema, requestBytes);
+              switch (req.body.case) {
+                case 'lookup': {
+                  const name = Buffer.from(req.body.value.name).toString();
+                  if (name === 'hello.txt') {
+                    return Buffer.from(
+                      toBinary(
+                        FsResponseSchema,
+                        create(FsResponseSchema, {
+                          body: {
+                            case: 'entry',
+                            value: {
+                              attr: { ino: 42n, kind: FsFileType.REGULAR, size: 5n },
+                              generation: 1n,
+                            },
+                          },
+                          id: req.id,
+                        }),
+                      ),
+                    );
+                  }
+                  return Buffer.from(
+                    toBinary(
+                      FsResponseSchema,
+                      create(FsResponseSchema, {
+                        body: { case: 'error', value: { errno: Errno.ENOENT, message: 'not found' } },
+                        id: req.id,
+                      }),
+                    ),
+                  );
+                }
+                case 'open': {
+                  return Buffer.from(
+                    toBinary(
+                      FsResponseSchema,
+                      create(FsResponseSchema, {
+                        body: { case: 'opened', value: { fh: 7n, openFlags: 0 } },
+                        id: req.id,
+                      }),
+                    ),
+                  );
+                }
+                case 'read': {
+                  return Buffer.from(
+                    toBinary(
+                      FsResponseSchema,
+                      create(FsResponseSchema, {
+                        body: { case: 'data', value: { data: Buffer.from('hello'), eof: true } },
+                        id: req.id,
+                      }),
+                    ),
+                  );
+                }
+                case 'watchControl': {
+                  return Buffer.from(
+                    toBinary(
+                      FsResponseSchema,
+                      create(FsResponseSchema, {
+                        body: watching
+                          ? { case: 'ok', value: {} }
+                          : {
+                              case: 'error',
+                              value: { errno: Errno.ENOSYS, message: 'fs.watch is not active' },
+                            },
+                        id: req.id,
+                      }),
+                    ),
+                  );
+                }
+                default: {
+                  return Buffer.from(
+                    toBinary(
+                      FsResponseSchema,
+                      create(FsResponseSchema, {
+                        body: { case: 'error', value: { errno: Errno.ENOSYS, message: 'unsupported' } },
+                        id: req.id,
+                      }),
+                    ),
+                  );
+                }
+              }
+            },
+            handleRequestSync: () => {
+              throw new Error('handleRequestSync should not be called by async stream');
+            },
+            isCaseSensitive: () => true,
+            isReadOnly: () => readOnly,
+            isWatching: () => watching,
+            mountedReply: () =>
+              Buffer.from(
+                toBinary(
+                  FsMountedSchema,
+                  create(FsMountedSchema, {
+                    capabilities: watching
+                      ? caps.rbepCapabilities
+                      : caps.rbepCapabilities.filter((c) => c !== 'fs.watch'),
+                    generation: 1n,
+                    lockMode: FsLockMode.LOCAL,
+                    maxIoBytes: 512 * 1024,
+                    readOnly,
+                    root: { ino: 1n, kind: FsFileType.DIRECTORY },
+                  }),
+                ),
+              ),
+            nextWatchEvent: () => {
+              if (!watching && queue.length === 0) return Promise.resolve(null);
+              if (queue.length > 0) return Promise.resolve(queue.shift() ?? null);
+              return new Promise<Buffer | null>((resolve) => {
+                waiter = resolve;
+              });
+            },
+            root: () => mountRoot,
+            startWatch: async () => {
+              if (readOnly) return false;
+              watching = true;
+              return true;
+            },
+            stopWatch: () => {
+              if (watching) {
+                watching = false;
+                stopCount += 1;
+                enqueue(null);
+              }
+            },
+          };
+          return instance;
+        },
+      },
+      fsCapabilities: () => caps,
+      isPathCaseSensitive: () => true,
+      resolveRoot: (_allowed, req) => req,
+    };
+
+    return { addon, getStopCount: () => stopCount, opened, pushEvent };
+  };
+
+  it('advertises fs.watch, serves lookup/open/read, handles watchControl, and streams FsEventBatch', async () => {
+    const stub = createStubAddon();
+    const client = new TestClient(server({ exclude: ['.env'], native: stub.addon }));
+    const welcome = await client.hello(['fs', 'fs.write', 'fs.watch']);
+    expect(welcome.capabilities).toContain('fs.watch');
+
+    const id = client.open({
+      case: 'open',
+      value: {
+        kind: {
+          case: 'fs',
+          value: { readOnly: false, resume: new Uint8Array(), root: Buffer.from('') },
+        },
+      },
+    });
+    const first = await client.until(id, (f) => f.body.case === 'fsResponse');
+    expect(first.body.case === 'fsResponse' && first.body.value.body.case).toBe('mounted');
+    if (first.body.case === 'fsResponse' && first.body.value.body.case === 'mounted') {
+      expect(first.body.value.body.value.capabilities).toContain('fs.watch');
+    }
+    expect(stub.opened[0]?.options?.exclude).toEqual(['.env']);
+
+    const entry = await client.fs(id, {
+      case: 'lookup',
+      value: { name: Buffer.from('hello.txt'), parent: 1n },
+    });
+    expect(entry.case === 'entry' && entry.value.attr?.ino).toBe(42n);
+
+    const opened = await client.fs(id, { case: 'open', value: { flags: 0, ino: 42n } });
+    expect(opened.case === 'opened' && opened.value.fh).toBe(7n);
+
+    const read = await client.fs(id, { case: 'read', value: { fh: 7n, ino: 42n, offset: 0n, size: 16 } });
+    expect(read.case === 'data' && Buffer.from(read.value.data).toString()).toBe('hello');
+
+    const ctrl = await client.fs(id, {
+      case: 'watchControl',
+      value: { debounceMs: 50, enabled: true },
+    });
+    expect(ctrl.case).toBe('ok');
+
+    // Push an unsolicited FsEventBatch from the native watcher.
+    const eventResp = create(FsResponseSchema, {
+      body: {
+        case: 'fsEvents',
+        value: create(FsEventBatchSchema, {
+          events: [
+            create(FsEventSchema, {
+              ino: 42n,
+              kind: FsEventKind.WRITE,
+              name: Buffer.from('hello.txt'),
+              oldPath: new Uint8Array(),
+              parentIno: 1n,
+              path: Buffer.from('hello.txt'),
+            }),
+          ],
+          seq: 1n,
+        }),
+      },
+      id: 0n,
+    });
+    stub.pushEvent(Buffer.from(toBinary(FsResponseSchema, eventResp)));
+
+    const evFrame = await client.until(
+      id,
+      (f) => f.body.case === 'fsResponse' && f.body.value.body.case === 'fsEvents',
+    );
+    expect(evFrame.body.case === 'fsResponse' && evFrame.body.value.id).toBe(0n);
+    if (evFrame.body.case === 'fsResponse' && evFrame.body.value.body.case === 'fsEvents') {
+      expect(evFrame.body.value.body.value.seq).toBe(1n);
+      expect(Buffer.from(evFrame.body.value.body.value.events[0].path).toString()).toBe('hello.txt');
+    }
+
+    client.session.transportEnded();
+    expect(stub.getStopCount()).toBe(1);
+  });
+
+  it('omits fs.watch and returns ENOSYS for watchControl on read-only native mounts', async () => {
+    const stub = createStubAddon();
+    const client = new TestClient(server({ native: stub.addon }));
+    await client.hello(['fs', 'fs.watch']);
+
+    const id = client.open({
+      case: 'open',
+      value: {
+        kind: {
+          case: 'fs',
+          value: { readOnly: true, resume: new Uint8Array(), root: Buffer.from('') },
+        },
+      },
+    });
+    const first = await client.until(id, (f) => f.body.case === 'fsResponse');
+    if (first.body.case === 'fsResponse' && first.body.value.body.case === 'mounted') {
+      expect(first.body.value.body.value.capabilities).not.toContain('fs.watch');
+    }
+
+    const ctrl = await client.fs(id, {
+      case: 'watchControl',
+      value: { debounceMs: 50, enabled: true },
+    });
+    expect(ctrl.case === 'error' && ctrl.value.errno).toBe(Errno.ENOSYS);
+  });
+});
+
+describe.runIf(NATIVE_ADDON !== undefined)('fs (native addon)', () => {
+  it('auto-enables NativeHostFs, advertises fs.watch, serves lookup/open/read, handles watchControl, and streams real OS watch events', async () => {
+    const trackedPath = join(root, 'tracked.txt');
+    await writeFile(trackedPath, 'initial-payload');
+    await writeFile(join(root, 'secret.env'), 'TOKEN=123');
+
+    // Omit `native` to verify ExecutorServer auto-loads the native addon by default.
+    const nativeServer = new ExecutorServer({
+      checkToken: (token) => token.length === 1 && token[0] === 1,
+      exec: { termGraceMs: 100 },
+      fs: {
+        exclude: ['secret.env'],
+        resolveRoot: (bytes) => join(root, Buffer.from(bytes).toString()),
+        resumeMs: 5000,
+      },
+      implementation: { name: 'test-native-server', version: '0' },
+    });
+
+    const client = new TestClient(nativeServer);
+    const welcome = await client.hello(['fs', 'fs.write', 'fs.watch']);
+    expect(welcome.capabilities).toContain('fs.watch');
+
+    const id = client.open({
+      case: 'open',
+      value: {
+        kind: {
+          case: 'fs',
+          value: { readOnly: false, resume: new Uint8Array(), root: Buffer.from('') },
+        },
+      },
+    });
+    const mountedFrame = await client.until(id, (f) => f.body.case === 'fsResponse');
+    expect(mountedFrame.body.case === 'fsResponse' && mountedFrame.body.value.body.case).toBe(
+      'mounted',
+    );
+    if (
+      mountedFrame.body.case === 'fsResponse' &&
+      mountedFrame.body.value.body.case === 'mounted'
+    ) {
+      expect(mountedFrame.body.value.body.value.capabilities).toContain('fs.watch');
+    }
+
+    // Excluded path returns ENOENT.
+    const excluded = await client.fs(id, {
+      case: 'lookup',
+      value: { name: Buffer.from('secret.env'), parent: 1n },
+    });
+    expect(excluded.case === 'error' && excluded.value.errno).toBe(Errno.ENOENT);
+
+    // Lookup, open, and read tracked.txt.
+    const entry = await client.fs(id, {
+      case: 'lookup',
+      value: { name: Buffer.from('tracked.txt'), parent: 1n },
+    });
+    expect(entry.case).toBe('entry');
+    const ino = entry.case === 'entry' ? entry.value.attr!.ino : 0n;
+
+    const opened = await client.fs(id, { case: 'open', value: { flags: 0, ino } });
+    expect(opened.case).toBe('opened');
+    const fh = opened.case === 'opened' ? opened.value.fh : 0n;
+
+    const data = await client.fs(id, { case: 'read', value: { fh, ino, offset: 0n, size: 64 } });
+    expect(data.case === 'data' && Buffer.from(data.value.data).toString()).toBe('initial-payload');
+    await client.fs(id, { case: 'release', value: { fh, ino } });
+
+    // watchControl succeeds instead of returning ENOSYS.
+    const ctrl = await client.fs(id, {
+      case: 'watchControl',
+      value: { debounceMs: 25, enabled: true },
+    });
+    expect(ctrl.case).toBe('ok');
+
+    // Allow the OS watcher to arm, then perform an external host write.
+    await delay(80);
+    await writeFile(trackedPath, 'updated-externally');
+
+    const eventFrame = await client.until(
+      id,
+      (f) =>
+        f.body.case === 'fsResponse' &&
+        f.body.value.body.case === 'fsEvents' &&
+        f.body.value.body.value.events.some(
+          (ev) => Buffer.from(ev.path).toString() === 'tracked.txt',
+        ),
+      5000,
+    );
+    expect(eventFrame.body.case === 'fsResponse' && eventFrame.body.value.id).toBe(0n);
+    if (
+      eventFrame.body.case === 'fsResponse' &&
+      eventFrame.body.value.body.case === 'fsEvents'
+    ) {
+      const ev = eventFrame.body.value.body.value.events.find(
+        (e) => Buffer.from(e.path).toString() === 'tracked.txt',
+      );
+      expect(ev?.ino).toBe(ino);
+      expect(ev?.parentIno).toBe(1n);
+    }
+
+    client.session.transportEnded();
   });
 });
