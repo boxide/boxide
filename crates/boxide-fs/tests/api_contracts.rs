@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use boxide_fs::client::{CacheConfig, FsClient, MountOptions};
+use boxide_fs::client::{CacheConfig, FsClient, MountOptions, init_exec_epoch_at, record_exec_epoch_at};
 use boxide_fs::server::{HostFs, HostFsBuilder, PathPolicy, PathPolicyBuilder};
 use boxide_fs::{
   ChannelTransport, ClientTransport, Error, ErrorKind, FsBackend, FsBackendExt, FsCapabilities, FsLayer, RootPolicy, RootPolicyError,
@@ -51,6 +51,9 @@ fn mount_options_and_cache_config_defaults_and_chainable_setters() {
     .case_insensitive(true)
     .watch_supported(true)
     .hybrid_tmp_dir("/tmp/custom-backing")
+    .hybrid_tmp_local_prefixes(["app-paste", "app-*"])
+    .exec_epoch_path("/run/custom/fs-epoch")
+    .fs_name("custom-fs")
     .cache(cache);
 
   assert_eq!(opts.target, "/mnt/workspace");
@@ -63,6 +66,9 @@ fn mount_options_and_cache_config_defaults_and_chainable_setters() {
   assert!(opts.case_insensitive);
   assert!(opts.watch_supported);
   assert_eq!(opts.hybrid_tmp.as_deref(), Some(std::path::Path::new("/tmp/custom-backing")));
+  assert_eq!(opts.hybrid_tmp_local_prefixes, vec!["app-paste".to_owned(), "app-*".to_owned()]);
+  assert_eq!(opts.exec_epoch_path, std::path::Path::new("/run/custom/fs-epoch"));
+  assert_eq!(opts.fs_name, "custom-fs");
   assert_eq!(opts.cache.attr_ttl, Duration::from_secs(60));
   assert_eq!(opts.cache.entry_ttl, Duration::from_secs(30));
   assert_eq!(opts.cache.negative_ttl, Duration::from_secs(10));
@@ -70,6 +76,13 @@ fn mount_options_and_cache_config_defaults_and_chainable_setters() {
   assert!(!opts.cache.write_behind);
   assert!(!opts.cache.prefetch);
   assert_eq!(opts.cache.max_io_bytes, 131_072);
+
+  let dir = tempfile::tempdir().unwrap();
+  let epoch_path = dir.path().join("custom-epoch");
+  init_exec_epoch_at(&epoch_path);
+  record_exec_epoch_at(&epoch_path, "remote-dev", "/srv/project");
+  let contents = std::fs::read_to_string(&epoch_path).unwrap();
+  assert_eq!(contents, "remote-dev\t/srv/project\n");
 }
 
 #[test]

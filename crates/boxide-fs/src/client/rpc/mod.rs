@@ -164,6 +164,16 @@ impl FsClient {
     })
   }
 
+  /// Permanently cancels the session, failing all in-flight RPCs with `EIO`
+  /// and stopping any active or future reconnection attempts immediately.
+  ///
+  /// Transport bridges can call this on a permanent server-initiated teardown
+  /// (such as `FsForceUnmount`) to abort reconnection without waiting for the
+  /// reconnect window to expire.
+  pub fn cancel(&self) {
+    fail_all_and_cancel(&self.pending, &self.cancel, &self.state_tx, EIO);
+  }
+
   /// Waits until the session terminates permanently (disconnect without
   /// reconnect, reconnect window exhausted, or explicit cancellation).
   pub async fn cancelled(&self) {

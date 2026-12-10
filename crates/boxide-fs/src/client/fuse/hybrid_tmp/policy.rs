@@ -68,26 +68,10 @@ pub(crate) enum RenameOutcome {
   LocalToRemote { src_path: PathBuf, perm: u16 },
 }
 
-/// True when `name` looks like a Linux ELF shared object or native addon
-/// filename (`*.so`, `*.so.<version>` such as `libfoo.so.1.2`, or `*.node`
-/// such as Bun/Node-API native addons).
-fn is_shared_library(name: &str) -> bool {
-  if name.ends_with(".so") && name.len() > 3 {
-    return true;
-  }
-  if name.ends_with(".node") && name.len() > 5 {
-    return true;
-  }
-  if let Some((stem, ver)) = name.rsplit_once(".so.") {
-    return !stem.is_empty() && !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-  }
-  false
-}
-
 /// True when a top-level entry under `/tmp` belongs exclusively to the actor
 /// and should stay on local tmpfs rather than crossing `FsService`.
-pub(crate) fn is_local_prefix(name: &str) -> bool {
-  name == "cc-socks" || name == "boxide-paste" || name.starts_with("boxide-") || name.starts_with(".bun-") || is_shared_library(name)
+pub(super) fn is_local_prefix(name: &str, custom_prefixes: &[String]) -> bool {
+  crate::client::config::matches_hybrid_tmp_local_prefix(name, custom_prefixes)
 }
 
 pub(super) fn now_ts() -> (i64, u32) {
