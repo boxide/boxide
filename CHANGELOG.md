@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/boxide/boxide/compare/v0.1.7...v0.1.8) (2026-12-10)
+
+
+### Features
+
+* **exec:** add Proc title, last_activity_ms, OSC 7501 status, and OSC7577_TOKEN scrubbing ([#31](https://github.com/boxide/boxide/issues/31)) ([9f02b4d](https://github.com/boxide/boxide/commit/9f02b4df35c78485da0554851c609cfaf65bb42b))
+
 ## [0.1.7](https://github.com/boxide/boxide/compare/v0.1.6...v0.1.7) (2026-12-10)
 
 

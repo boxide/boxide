@@ -1,6 +1,6 @@
 {
   "name": "@boxide/remote-fs",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "RBEP v1 host filesystem server and optional native cross-platform bindings",
   "type": "module",
   "license": "Apache-2.0",
