@@ -56,12 +56,10 @@ impl CompiledRules {
       }
     }
 
-    let abs_set = abs_builder
-      .build()
-      .map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile absolute policy globs: {err}")))?;
-    let rel_set = rel_builder
-      .build()
-      .map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile relative policy globs: {err}")))?;
+    let abs_set =
+      abs_builder.build().map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile absolute policy globs: {err}")))?;
+    let rel_set =
+      rel_builder.build().map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile relative policy globs: {err}")))?;
 
     Ok(Self {
       abs_set,

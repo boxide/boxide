@@ -201,19 +201,15 @@ async fn live_fuser_mount_kernel_cache_and_host_notify_invalidation() {
   };
   let server_transport = ChannelTransport::new(server_resp_tx, server_req_rx);
   let client_transport = ChannelTransport::new(client_req_tx, client_resp_rx);
-  let server = tokio::spawn(async move {
-    crate::server::HostFs::serve(mount_req, server_transport, crate::server::HostFs::open_mount).await
-  });
+  let server =
+    tokio::spawn(async move { crate::server::HostFs::serve(mount_req, server_transport, crate::server::HostFs::open_mount).await });
 
   let (uid, gid) = current_uid_gid();
   let config = MountOptions::new(mnt_dir.path().to_string_lossy().into_owned())
     .executor("local")
     .source(host_dir.path().to_string_lossy().into_owned())
     .owner(uid, gid);
-  let guard = config
-    .mount_fuse(client_transport)
-    .await
-    .expect("live FUSE mount should succeed once /dev/fuse is accessible");
+  let guard = config.mount_fuse(client_transport).await.expect("live FUSE mount should succeed once /dev/fuse is accessible");
 
   let mnt_hello = mnt_dir.path().join("hello.txt");
   let mnt_nested = mnt_dir.path().join("sub/dir/nested.txt");
@@ -420,11 +416,7 @@ async fn repro_f18_remote_lock_handles_local_fh_without_ebadf() {
   });
 
   let client = FsClient::from_transport(ChannelTransport::new(req_tx, resp_rx));
-  let config = MountOptions::new("/tmp/mnt")
-    .executor("build")
-    .source("/src")
-    .owner(1000, 1000)
-    .lock_mode(FsLockMode::Remote);
+  let config = MountOptions::new("/tmp/mnt").executor("build").source("/src").owner(1000, 1000).lock_mode(FsLockMode::Remote);
   let fs = BoxideFs::new(client, config);
 
   // Seed small_files cache for inode 5.

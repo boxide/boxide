@@ -106,16 +106,8 @@ async fn windows_pipes_capture_stdout_and_stderr() {
   let host = Host::new(Duration::from_secs(60));
   let proc = host.spawn(Spec::new(["cmd", "/C", "echo hello-out& echo hello-err 1>&2"])).unwrap();
   let (out, err, exit) = collect(&proc).await;
-  assert!(
-    String::from_utf8_lossy(&out).contains("hello-out"),
-    "stdout: {:?}",
-    String::from_utf8_lossy(&out)
-  );
-  assert!(
-    String::from_utf8_lossy(&err).contains("hello-err"),
-    "stderr: {:?}",
-    String::from_utf8_lossy(&err)
-  );
+  assert!(String::from_utf8_lossy(&out).contains("hello-out"), "stdout: {:?}", String::from_utf8_lossy(&out));
+  assert!(String::from_utf8_lossy(&err).contains("hello-err"), "stderr: {:?}", String::from_utf8_lossy(&err));
   assert_eq!(
     exit,
     Exit {

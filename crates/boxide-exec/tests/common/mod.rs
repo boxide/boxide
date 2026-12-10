@@ -41,9 +41,5 @@ pub async fn read_until(live: &mut Live, marker: &str) -> String {
 
 /// A terminal of `rows` by `cols` that shows what a client receives.
 pub fn terminal(rows: u16, cols: u16) -> vt100::Parser {
-  vt100::Parser::new(
-    std::num::NonZeroU16::new(rows).expect("rows > 0"),
-    std::num::NonZeroU16::new(cols).expect("cols > 0"),
-    0,
-  )
+  vt100::Parser::new(std::num::NonZeroU16::new(rows).expect("rows > 0"), std::num::NonZeroU16::new(cols).expect("cols > 0"), 0)
 }

@@ -250,7 +250,11 @@ pub struct Live {
 
 impl Live {
   pub(crate) fn new(rx: mpsc::Receiver<Output>, behind: Arc<AtomicBool>, catch_up: Option<(Weak<Mutex<Fanout>>, u64)>) -> Self {
-    Self { rx, behind, catch_up }
+    Self {
+      rx,
+      behind,
+      catch_up,
+    }
   }
 
   /// Waits for the next output event.

@@ -19,9 +19,7 @@ async fn handshake_succeeds_and_exposes_welcome_and_capabilities() {
 
   let session = Session::connect(
     client_io,
-    Hello::new()
-      .with_capabilities(vec!["exec".into(), "fs".into(), "fs.watch".into()])
-      .with_token(b"session-token".to_vec()),
+    Hello::new().with_capabilities(vec!["exec".into(), "fs".into(), "fs.watch".into()]).with_token(b"session-token".to_vec()),
   )
   .await
   .expect("handshake should succeed");

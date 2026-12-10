@@ -78,7 +78,6 @@ fn host_fs_builder_configures_read_only_lock_mode_and_policy() {
   assert!(matches!(visible.body, Some(v1::fs_response::Body::Entry(_))));
 }
 
-
 #[tokio::test]
 async fn lookup_getattr_setattr_and_readdirplus() {
   let tmp = tempfile::tempdir().unwrap();
@@ -344,4 +343,3 @@ async fn create_write_read_flush_fsync_release() {
     errno::EBADF,
   );
 }
-
