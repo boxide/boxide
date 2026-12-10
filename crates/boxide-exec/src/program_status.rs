@@ -399,8 +399,8 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
   }
 
   let mut out = Vec::with_capacity((data.len() / 4) * 3 + 2);
-  let mut chunks = data.chunks_exact(4);
-  for chunk in &mut chunks {
+  let (chunks, remainder) = data.as_chunks::<4>();
+  for chunk in chunks {
     let a = b64_val(chunk[0])?;
     let b = b64_val(chunk[1])?;
     let c = b64_val(chunk[2])?;
@@ -409,7 +409,7 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     out.push((b << 4) | (c >> 2));
     out.push((c << 6) | d);
   }
-  match chunks.remainder() {
+  match remainder {
     [] => {}
     [b0, b1] => {
       let a = b64_val(*b0)?;
@@ -448,15 +448,15 @@ fn b64_val(b: u8) -> Option<u8> {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn encode_base64(input: &[u8], out: &mut Vec<u8>) {
-  let mut chunks = input.chunks_exact(3);
-  for chunk in &mut chunks {
+  let (chunks, remainder) = input.as_chunks::<3>();
+  for chunk in chunks {
     let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
     out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize]);
     out.push(B64_ALPHABET[((n >> 12) & 0x3f) as usize]);
     out.push(B64_ALPHABET[((n >> 6) & 0x3f) as usize]);
     out.push(B64_ALPHABET[(n & 0x3f) as usize]);
   }
-  match chunks.remainder() {
+  match remainder {
     [] => {}
     [b0] => {
       let n = u32::from(*b0) << 16;
