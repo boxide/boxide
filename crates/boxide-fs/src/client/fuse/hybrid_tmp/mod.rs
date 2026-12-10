@@ -16,7 +16,9 @@
 
 mod policy;
 
-pub(crate) use policy::{DEFAULT_BACKING_DIR, HYBRID_LOCAL_FH_BIT, LocalAttr, LocalDirEntry, LocalKind, RenameOutcome, is_local_prefix};
+#[cfg(test)]
+use policy::DEFAULT_BACKING_DIR;
+pub(crate) use policy::{HYBRID_LOCAL_FH_BIT, LocalAttr, LocalDirEntry, LocalKind, RenameOutcome, is_local_prefix};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};

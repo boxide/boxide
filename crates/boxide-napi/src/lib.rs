@@ -255,7 +255,7 @@ mod tests {
 
     assert!(fs_handle.is_read_only());
     assert_eq!(fs_handle.lock_mode(), v1::FsLockMode::Remote);
-    assert_eq!(fs_handle.root(), fs::canonicalize(&workspace).unwrap());
+    assert_eq!(fs_handle.root(), dunce::canonicalize(&workspace).unwrap());
 
     // Escaping allowed_roots must fail.
     let outside = TempDir::new().unwrap();
