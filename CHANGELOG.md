@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/boxide/boxide/compare/v0.1.2...v0.1.3) (2026-12-10)
+
+
+### Miscellaneous Chores
+
+* release 0.1.3 ([e0b1066](https://github.com/boxide/boxide/commit/e0b1066a87ce3f72fec5eec27364553cd4c7ae11))
+
 ## [0.1.2](https://github.com/boxide/boxide/compare/v0.1.1...v0.1.2) (2026-12-10)
 
 
