@@ -1,7 +1,7 @@
 {
   "name": "@boxide/root",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "packageManager": "pnpm@12.18.0",
   "scripts": {
@@ -15,8 +15,10 @@
   },
   "devDependencies": {
     "@bufbuild/buf": "catalog:",
+    "@decimalturn/toml-patch": "catalog:",
     "@napi-rs/cli": "catalog:",
     "@types/node": "catalog:",
+    "bumpp": "catalog:",
     "oxlint": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",
