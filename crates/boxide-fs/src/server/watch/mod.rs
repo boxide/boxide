@@ -31,7 +31,10 @@ pub(crate) const MAX_BATCH_EVENTS: usize = 256;
 const MAX_RAW_EVENTS: usize = 1024;
 
 /// Live control handle for a running host watcher attached to a session.
-pub(crate) struct WatchHandle {
+///
+/// Dropping the handle aborts the background debounce task and stops the OS
+/// filesystem watcher.
+pub struct WatchHandle {
   enabled: Arc<AtomicBool>,
   debounce_ms: Arc<AtomicU64>,
   _watcher: RecommendedWatcher,
@@ -40,7 +43,7 @@ pub(crate) struct WatchHandle {
 
 impl WatchHandle {
   /// Updates runtime watch parameters from a client [`v1::FsWatchControl`].
-  pub(crate) fn apply_control(&self, ctrl: &v1::FsWatchControl) {
+  pub fn apply_control(&self, ctrl: &v1::FsWatchControl) {
     self.enabled.store(ctrl.enabled, Ordering::Release);
     if ctrl.debounce_ms > 0 {
       self.debounce_ms.store(u64::from(ctrl.debounce_ms), Ordering::Release);

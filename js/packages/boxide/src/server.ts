@@ -1,6 +1,6 @@
 import { Refusal, ServerSession, StatusCode } from '@boxide/protocol-rbep';
 import { execCapabilities, ExecHost, type ExecHostOptions } from '@boxide/remote-exec';
-import { fsCapabilities, FsHost, type FsHostOptions } from '@boxide/remote-fs';
+import { FsHost, type FsHostOptions } from '@boxide/remote-fs';
 
 export interface ExecutorServerOptions {
   checkToken: (token: Uint8Array) => boolean;
@@ -22,7 +22,7 @@ export class ExecutorServer {
   constructor(private readonly options: ExecutorServerOptions) {
     this.execHost = new ExecHost(options.exec);
     this.fsHost = new FsHost(options.fs);
-    this.capabilities = [...execCapabilities(Boolean(options.exec.loadPty)), ...fsCapabilities()];
+    this.capabilities = [...execCapabilities(Boolean(options.exec.loadPty)), ...this.fsHost.capabilities];
   }
 
   /** Starts a session over a transport; feed it with `data` (stdio) or `message` (WebSocket). */

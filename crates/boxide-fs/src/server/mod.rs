@@ -20,6 +20,7 @@ pub(crate) mod watch;
 
 pub use builder::HostFsBuilder;
 pub use policy::{PathPolicy, PathPolicyBuilder};
+pub use watch::WatchHandle;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -198,8 +199,27 @@ impl HostFs {
     self.build_mounted_reply(lock_mode, None)
   }
 
-  pub(super) fn mounted_reply_with_watch(&self, watch_supported: bool) -> v1::FsMounted {
-    self.build_mounted_reply(self.inner.lock_mode, Some(watch_supported))
+  /// Build the initial `rbep.v1.FsMounted` reply with an explicit `fs.watch`
+  /// capability flag (advertising `fs.watch` only when a host watcher is
+  /// actually active for this session).
+  pub fn mounted_reply_with_watch(&self, lock_mode: v1::FsLockMode, watch_supported: bool) -> v1::FsMounted {
+    self.build_mounted_reply(lock_mode, Some(watch_supported))
+  }
+
+  /// Start a host filesystem watcher for this mount, pushing debounced
+  /// `rbep.v1.FsResponse` (`id = 0`, `FsEvents`) frames onto `outbound`.
+  ///
+  /// Returns `None` if this mount is read-only, is a single-file root, or if
+  /// the OS watcher cannot be initialized (for example, when Linux `inotify`
+  /// directory limits are exceeded).
+  pub async fn start_watch(&self, outbound: tokio::sync::mpsc::Sender<v1::FsResponse>) -> Option<WatchHandle> {
+    if self.is_read_only() || self.is_file_root() {
+      return None;
+    }
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let handle = watch::start_watch(self.clone(), outbound, Arc::clone(&ready)).await?;
+    ready.notify_one();
+    Some(handle)
   }
 
   /// Synchronously dispatch a single `rbep.v1.FsRequest` and return its `rbep.v1.FsResponse`.

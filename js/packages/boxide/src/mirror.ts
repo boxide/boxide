@@ -9,7 +9,11 @@ import {
   type StreamOpen,
 } from '@boxide/protocol-rbep';
 import { execCapabilities, ExecHost, type PtyModule } from '@boxide/remote-exec';
-import { createRootResolver, fsCapabilities, FsHost } from '@boxide/remote-fs';
+import {
+  createRootResolver,
+  FsHost,
+  type NativeBoxideAddon,
+} from '@boxide/remote-fs';
 
 const IS_WINDOWS = process.platform === 'win32';
 const DEFAULT_TERM_GRACE_MS = 5000;
@@ -38,8 +42,14 @@ const BLOCKED_ENV_VARS = new Set([
 export interface MirrorFsOptions {
   /** Local host directories the remote peer is allowed to mount. */
   allowedRoots: string[];
+  /** Optional path rules to hide from lookup, directory listing, and tree prefetch (native addon). */
+  exclude?: string[];
+  /** Controls native `boxide-napi` (`NativeHostFs`) acceleration; defaults to `true` with pure-JS fallback. */
+  native?: boolean | NativeBoxideAddon;
   /** When `true`, writable reverse `FsMount` requests are rejected with `StatusCode.PERMISSION`. */
   readOnly?: boolean;
+  /** Optional path rules under which mutating operations fail with `EROFS` (native addon). */
+  readOnlyPaths?: string[];
   /** Optional custom root resolver; defaults to `createRootResolver(allowedRoots)`. */
   resolveRoot?: (root: Uint8Array, readOnly: boolean) => string;
   /** How long a dropped mount stays resumable (`fs.resume`); defaults to `0`. */
@@ -129,11 +139,14 @@ export class MirrorHost {
     if (options.fs) {
       const resolveRoot = options.fs.resolveRoot ?? createRootResolver(options.fs.allowedRoots);
       this.fsHost = new FsHost({
+        exclude: options.fs.exclude,
+        native: options.fs.native,
+        readOnlyPaths: options.fs.readOnlyPaths,
         resolveRoot,
         resumeMs: options.fs.resumeMs ?? 0,
       });
-      for (const cap of fsCapabilities()) {
-        if (this.fsReadOnly && cap === 'fs.write') continue;
+      for (const cap of this.fsHost.capabilities) {
+        if (this.fsReadOnly && (cap === 'fs.write' || cap === 'fs.watch')) continue;
         caps.push(cap);
       }
     }

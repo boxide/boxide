@@ -36,8 +36,8 @@
   },
   "scripts": {
     "build": "tsdown",
-    "build:native": "napi build --platform --release --manifest-path ../../../crates/boxide-napi/Cargo.toml",
-    "build:native:debug": "napi build --platform --manifest-path ../../../crates/boxide-napi/Cargo.toml",
+    "build:native": "napi build --platform --release --binary-only --output-dir . --manifest-path ../../../crates/boxide-napi/Cargo.toml",
+    "build:native:debug": "napi build --platform --binary-only --output-dir . --manifest-path ../../../crates/boxide-napi/Cargo.toml",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
