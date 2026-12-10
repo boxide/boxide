@@ -1,0 +1,37 @@
+# release-plz configuration for the boxide workspace.
+#
+# All workspace crates inherit `[workspace.package].version` and set
+# `publish = false` (no crates.io publishing yet). Versions are tracked via Git
+# tags (`vX.Y.Z`) and released through a single Release PR -> Draft GitHub
+# Release -> verify -> finalize publish flow in `.github/workflows/release.yml`.
+# JS workspace packages (`js/packages/*/package.json`) are kept in lockstep via
+# `scripts/sync-js-version.mjs`.
+
+[workspace]
+# Track versions from Git tags instead of querying crates.io, and skip
+# `cargo publish` and `cargo-semver-checks`.
+git_only = true
+publish = false
+semver_check = false
+# Disable per-crate releases, tags, GitHub Releases, and changelogs by default;
+# `boxide-rbep` cuts the unified workspace tag, Draft Release, and root changelog.
+release = false
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+
+[[package]]
+name = "boxide-rbep"
+release = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "v{{ version }}"
+# Keep the GitHub Release as a draft until `.github/workflows/release.yml`
+# finishes verification, then `finalize` publishes it.
+git_release_draft = true
+changelog_update = true
+changelog_path = "../../CHANGELOG.md"
+# Aggregate commits from every crate in the workspace into the single root
+# CHANGELOG.md and GitHub Release notes.
+changelog_include = ["*"]

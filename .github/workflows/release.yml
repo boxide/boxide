@@ -1,0 +1,233 @@
+# Release orchestration for `boxide`:
+#   1. `version` runs `release-plz` on pushes to `main` (opening/updating the
+#      Release PR and syncing `js/packages/*/package.json` versions to match
+#      `Cargo.toml`; once approved and merged, cutting the `vX.Y.Z` tag and a
+#      Draft GitHub Release). Pushes to `v*` tags and `workflow_dispatch` also
+#      enter here.
+#   2. `verify` builds and tests the tagged commit (Rust + JS + lockstep check).
+#   3. `finalize` publishes the completed Draft GitHub Release (`--draft=false
+#      --latest`) once verification succeeds.
+#
+# NOTICE(github-actions-pr): `release-plz` opens and updates the Release PR
+# using the repository's GitHub App token (`RELEASE_PLZ_APP_ID` /
+# `RELEASE_PLZ_APP_PRIVATE_KEY`, falling back to `GITHUB_TOKEN` if unset) so
+# `on: pull_request` checks (`check.yml`) run automatically on Release PRs.
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version and Release PR
+    runs-on: ubuntu-24.04
+    outputs:
+      should_run: ${{ steps.resolve.outputs.should_run }}
+      finalize: ${{ steps.resolve.outputs.finalize }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      ref: ${{ steps.resolve.outputs.ref }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASE_PLZ_APP_ID != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Cut tag and draft release (release-plz release)
+        id: release-plz-release
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Maintain Release PR (release-plz release-pr)
+        id: release-plz-pr
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Sync JS package versions on Release PR
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        env:
+          PR_JSON: ${{ steps.release-plz-pr.outputs.pr }}
+        run: |
+          set -euo pipefail
+          pr_branch=""
+          if [[ -n "${PR_JSON}" && "${PR_JSON}" != "null" ]]; then
+            pr_branch="$(jq -r '.head_branch // empty' <<< "${PR_JSON}")"
+          fi
+          if [[ -z "${pr_branch}" ]]; then
+            # Fallback to the default release-plz branch name when an existing
+            # Release PR was updated in place.
+            if git ls-remote --exit-code --heads origin release-plz-main >/dev/null 2>&1; then
+              pr_branch="release-plz-main"
+            fi
+          fi
+          if [[ -z "${pr_branch}" ]]; then
+            echo "No active Release PR branch to sync."
+            exit 0
+          fi
+
+          git fetch origin "${pr_branch}:refs/remotes/origin/${pr_branch}"
+          git checkout -B "${pr_branch}" "origin/${pr_branch}"
+          node scripts/sync-js-version.mjs
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json js/packages/*/package.json
+            git commit -m "chore(release): sync js package versions"
+            git push origin "HEAD:${pr_branch}"
+          else
+            echo "JS package versions already in sync on ${pr_branch}."
+          fi
+          git checkout "${GITHUB_SHA}"
+
+      - name: Resolve release target
+        id: resolve
+        shell: bash
+        env:
+          RELEASES_CREATED: ${{ steps.release-plz-release.outputs.releases_created }}
+          RELEASES_JSON: ${{ steps.release-plz-release.outputs.releases }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            release_tag=""
+            if [[ "${RELEASES_CREATED}" == "true" ]]; then
+              release_tag="$(jq -r 'map(select(.package_name == "boxide-rbep"))[0].tag // empty' <<< "${RELEASES_JSON}")"
+            fi
+            if [[ -z "${release_tag}" ]]; then
+              {
+                echo "should_run=false"
+                echo "finalize=false"
+                echo "tag="
+                echo "ref=${GITHUB_REF}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "release-plz produced unexpected tag: ${release_tag}" >&2
+              exit 1
+            fi
+            # Ensure the git tag ref exists on origin so downstream checkout steps
+            # resolve it deterministically.
+            git fetch origin "refs/tags/${release_tag}:refs/tags/${release_tag}" 2>/dev/null || true
+            if ! git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null; then
+              git tag "${release_tag}" "${GITHUB_SHA}"
+              git push origin "refs/tags/${release_tag}"
+            fi
+            {
+              echo "should_run=true"
+              echo "finalize=true"
+              echo "tag=${release_tag}"
+              echo "ref=refs/tags/${release_tag}"
+            } >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tag must be a stable v-prefixed semantic version (got ${GITHUB_REF_NAME})." >&2
+              exit 1
+            fi
+            {
+              echo "should_run=true"
+              echo "finalize=true"
+              echo "tag=${GITHUB_REF_NAME}"
+              echo "ref=${GITHUB_REF}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "should_run=true"
+              echo "finalize=false"
+              echo "tag="
+              echo "ref=${GITHUB_REF}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    name: Verify release
+    needs: version
+    if: needs.version.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - run: cargo test --workspace --no-fail-fast
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
+
+      - run: pnpm test:js
+
+      - run: pnpm lint
+
+      - run: node scripts/sync-js-version.mjs --check
+
+  finalize:
+    name: Publish GitHub Release
+    needs:
+      - version
+      - verify
+    if: needs.version.outputs.finalize == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Ensure release exists and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --draft --title "$RELEASE_TAG" --generate-notes
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --latest
