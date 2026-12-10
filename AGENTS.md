@@ -26,12 +26,12 @@ Dependencies point downward; lower layers never depend on layers above them.
 - `js/packages/protocol-rbep/` (`@boxide/protocol-rbep`): Runtime-agnostic RBEP v1 wire framing, session state machines, and Buf-generated TypeScript Protobuf types.
 - `js/packages/remote-exec/` (`@boxide/remote-exec`): RBEP v1 host process and PTY execution runtime (`MirrorHost`, local exec host).
 - `js/packages/remote-fs/` (`@boxide/remote-fs`): RBEP v1 host filesystem server and optional native `napi-rs` addon loader (`src/native.ts`).
-- `js/packages/boxide-js/` (`boxide-js`): Umbrella TypeScript SDK combining `@boxide/protocol-rbep`, `@boxide/remote-exec`, and `@boxide/remote-fs`.
+- `js/packages/boxide/` (`boxide`): Umbrella TypeScript SDK combining `@boxide/protocol-rbep`, `@boxide/remote-exec`, and `@boxide/remote-fs`.
 
 ### Examples
 
 - `crates/boxide-rbep/examples/executor-server.rs`: Reference Rust RBEP v1 executor server combining `boxide-rbep`, `boxide-exec`, and `boxide-fs`.
-- `js/examples/executor-server.mjs`: Reference Node.js RBEP v1 executor server using `boxide-js`.
+- `js/examples/executor-server.mjs`: Reference Node.js RBEP v1 executor server using `boxide`.
 
 ## Rust Engineering Discipline
 

@@ -1,6 +1,6 @@
 # boxide
 
-Rust + pnpm monorepo for **RBEP v1** (Remote Boxide Exec Protocol): full-duplex framed session multiplexing (`boxide-rbep`), cross-platform PTY/pipe execution (`boxide-exec`), native cross-platform host filesystem & Linux FUSE3 client (`boxide-fs`), Node.js / Bun `napi-rs` bindings (`boxide-napi`), and the TypeScript SDK (`boxide-js`).
+Rust + pnpm monorepo for **RBEP v1** (Remote Boxide Exec Protocol): full-duplex framed session multiplexing (`boxide-rbep`), cross-platform PTY/pipe execution (`boxide-exec`), native cross-platform host filesystem & Linux FUSE3 client (`boxide-fs`), Node.js / Bun `napi-rs` bindings (`boxide-napi`), and the TypeScript SDK (`boxide`).
 
 ## Repository Layout
 
@@ -23,7 +23,7 @@ boxide/
 │       ├── protocol-rbep/             # `@boxide/protocol-rbep` — runtime-agnostic RBEP v1 protocol & wire types
 │       ├── remote-exec/               # `@boxide/remote-exec` — host process & PTY execution runtime
 │       ├── remote-fs/                 # `@boxide/remote-fs` — host filesystem server & native addon types
-│       └── boxide-js/                 # `boxide-js` — umbrella package (`ExecutorServer`, `MirrorHost`)
+│       └── boxide/                    # `boxide` — umbrella package (`ExecutorServer`, `MirrorHost`)
 └── docs/
     └── fs-architecture.md             # `boxide-fs` module layout, API facade, and caching design
 ```

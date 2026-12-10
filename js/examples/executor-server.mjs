@@ -16,7 +16,7 @@ import {
   ExecutorServer,
   Refusal,
   StatusCode,
-} from '../packages/boxide-js/dist/index.mjs';
+} from '../packages/boxide/dist/index.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -49,19 +49,19 @@ const executorServer = new ExecutorServer({
       const reqPath = Buffer.from(requested).toString('utf8');
       const matched = allowedLookup.get(reqPath) ?? allowedLookup.get(path.resolve(reqPath));
       if (matched) {
-        console.log(`[boxide-js] FsMount OK: ${reqPath} -> ${matched}`);
+        console.log(`[boxide] FsMount OK: ${reqPath} -> ${matched}`);
         return matched;
       }
-      console.log(`[boxide-js] FsMount denied: ${reqPath}`);
+      console.log(`[boxide] FsMount denied: ${reqPath}`);
       throw new Refusal(StatusCode.NOT_FOUND, `mount root not exposed: ${reqPath}`);
     },
     resumeMs: 10_000,
   },
-  implementation: { name: 'boxide-js-example', version: '0.1.1' },
+  implementation: { name: 'boxide-example', version: '0.1.1' },
 });
 
 const server = net.createServer((socket) => {
-  console.log('[boxide-js] RBEP peer connected');
+  console.log('[boxide] RBEP peer connected');
   const session = executorServer.session({
     end: () => socket.end(),
     write: (bytes) => {
@@ -70,7 +70,7 @@ const server = net.createServer((socket) => {
   });
   socket.on('data', (chunk) => session.data(chunk));
   socket.on('end', () => {
-    console.log('[boxide-js] RBEP peer disconnected');
+    console.log('[boxide] RBEP peer disconnected');
     session.transportEnded();
   });
   socket.on('error', () => session.transportEnded());
@@ -79,13 +79,13 @@ const server = net.createServer((socket) => {
 if (values.unix) {
   if (fs.existsSync(values.unix)) fs.unlinkSync(values.unix);
   server.listen(values.unix, () => {
-    console.log(`[boxide-js] listening on unix:${values.unix}`);
-    console.log(`[boxide-js] exposed roots: ${allowedRoots.join(', ')}`);
+    console.log(`[boxide] listening on unix:${values.unix}`);
+    console.log(`[boxide] exposed roots: ${allowedRoots.join(', ')}`);
   });
 } else {
   const port = Number(values.port);
   server.listen(port, values.host, () => {
-    console.log(`[boxide-js] listening on ${values.host}:${port}`);
-    console.log(`[boxide-js] exposed roots: ${allowedRoots.join(', ')}`);
+    console.log(`[boxide] listening on ${values.host}:${port}`);
+    console.log(`[boxide] exposed roots: ${allowedRoots.join(', ')}`);
   });
 }

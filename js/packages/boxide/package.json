@@ -1,5 +1,5 @@
 {
-  "name": "boxide-js",
+  "name": "boxide",
   "version": "0.1.1",
   "description": "RBEP v1 TypeScript SDK combining protocol, remote exec, and remote fs packages",
   "type": "module",

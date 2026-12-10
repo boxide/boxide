@@ -24,12 +24,12 @@ Make the PR useful to reviewers and callers. Explain the final behavior, show ex
 
 ## Inspect caller-visible changes
 
-Trace changed contracts through the layers that expose them: `proto/rbep/v1/` schemas, generated Rust (`boxide-proto`) and TypeScript (`@boxide/protocol-rbep`) wire types, session framing and flow control (`boxide-rbep`, `@boxide/protocol-rbep`), process/PTY hosting (`boxide-exec`, `@boxide/remote-exec`), filesystem server/client & FUSE3 (`boxide-fs`, `@boxide/remote-fs`), the N-API contract (`crates/boxide-napi/src/lib.rs` ↔ `js/packages/remote-fs/src/native.ts`), and the umbrella SDK (`boxide-js`). Inspect only relevant layers.
+Trace changed contracts through the layers that expose them: `proto/rbep/v1/` schemas, generated Rust (`boxide-proto`) and TypeScript (`@boxide/protocol-rbep`) wire types, session framing and flow control (`boxide-rbep`, `@boxide/protocol-rbep`), process/PTY hosting (`boxide-exec`, `@boxide/remote-exec`), filesystem server/client & FUSE3 (`boxide-fs`, `@boxide/remote-fs`), the N-API contract (`crates/boxide-napi/src/lib.rs` ↔ `js/packages/remote-fs/src/native.ts`), and the umbrella SDK (`boxide`). Inspect only relevant layers.
 
 Resolve these surfaces explicitly, including when unchanged:
 
 - **Protobuf / RBEP wire protocol:** inspect `proto/rbep/v1/` schemas, generated bindings, framing/credit rules, capability flags, and server/client handlers. Show changed messages, fields, enums, capabilities, and runtime behavior, including field numbers and compatibility implications. If unchanged, say **No Protobuf or RBEP wire changes**. Generated bindings are evidence, not files to edit by hand.
-- **Rust & TypeScript / N-API public API:** inspect exported Rust types/methods/errors (`boxide-rbep`, `boxide-exec`, `boxide-fs`, `boxide-napi`) and exported JS/TS packages (`@boxide/protocol-rbep`, `@boxide/remote-exec`, `@boxide/remote-fs`, `boxide-js`), including 1-for-1 N-API binding signatures and advertised capabilities. If unchanged, say **No public API changes**.
+- **Rust & TypeScript / N-API public API:** inspect exported Rust types/methods/errors (`boxide-rbep`, `boxide-exec`, `boxide-fs`, `boxide-napi`) and exported JS/TS packages (`@boxide/protocol-rbep`, `@boxide/remote-exec`, `@boxide/remote-fs`, `boxide`), including 1-for-1 N-API binding signatures and advertised capabilities. If unchanged, say **No public API changes**.
 
 Classify findings as added, removed, changed, or internal-only. Cover exported functions, methods, types, fields, variants, and re-exports; accepted inputs, defaults, return values, errors, and serialization; and security, confinement, capability, or lifecycle changes that affect existing calls. Report removals explicitly, including when none were found in the inspected public surfaces.
 
