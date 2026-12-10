@@ -1,6 +1,6 @@
 {
   "name": "@boxide/remote-exec",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "RBEP v1 host process and PTY execution runtime",
   "type": "module",
   "license": "Apache-2.0",
