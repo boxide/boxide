@@ -1,6 +1,6 @@
 use boxide_exec::{
-  Capacity, Client, Error, Event, Exit, Host, Input, Live, OnFull, Output, Proc, RecvError, Spec, Subscriber, Subscription, TermFallback,
-  TryRecvError,
+  BlockedKind, Capacity, Client, Error, Event, Exit, Host, Input, Live, OnFull, Output, Proc, ProgramState, ProgramStatus, RecvError, Spec,
+  Subscriber, Subscription, TermFallback, TryRecvError,
 };
 
 fn assert_send<T: Send>() {}
@@ -23,6 +23,9 @@ fn public_types_are_send_and_sync_as_expected() {
   assert_send_sync::<TermFallback>();
   assert_send_sync::<RecvError>();
   assert_send_sync::<TryRecvError>();
+  assert_send_sync::<ProgramStatus>();
+  assert_send_sync::<ProgramState>();
+  assert_send_sync::<BlockedKind>();
 
   assert_send::<Subscription>();
   assert_send::<Live>();

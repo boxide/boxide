@@ -12,6 +12,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::exit::lost;
 use crate::proc::{Ends, Proc};
+use crate::types::OSC7577_TOKEN_ENV;
 use crate::{Error, Input, Output, Spec, platform};
 
 /// Bytes read from stdout or stderr at once.
@@ -26,6 +27,10 @@ pub(crate) fn spawn(spec: &Spec, tasks: &TaskTracker, cancel: &CancellationToken
     }
     if spec.clear_env {
       command.env_clear();
+    } else {
+      // Reference: https://www.superlogical.com/rex/docs/build/program-resume
+      // Never inherit the parent terminal's OSC 7577 resume token into child processes.
+      command.env_remove(OSC7577_TOKEN_ENV);
     }
     command.envs(spec.env.iter().cloned());
     command.stdin(if spec.no_stdin {
