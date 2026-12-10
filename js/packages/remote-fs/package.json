@@ -43,11 +43,15 @@
   },
   "dependencies": {
     "@boxide/protocol-rbep": "workspace:*",
-    "@bufbuild/protobuf": "catalog:"
+    "@bufbuild/protobuf": "catalog:",
+    "@moeru/std": "catalog:",
+    "es-toolkit": "catalog:",
+    "std-env": "catalog:"
   },
   "devDependencies": {
     "@napi-rs/cli": "catalog:",
     "@types/node": "catalog:",
+    "pathe": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:"
   },

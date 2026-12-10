@@ -1,4 +1,5 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
+import { intersection } from 'es-toolkit';
 
 import type { ExecStartSchema } from './generated/rbep/v1/exec_pb';
 import type { FsMountSchema } from './generated/rbep/v1/fs_pb';
@@ -152,8 +153,7 @@ export class ServerSession extends SessionCore<BaseStream> {
       this.finish(StatusCode.PERMISSION, 'session token refused');
       return;
     }
-    const own = new Set(this.options.capabilities);
-    this.granted = new Set(hello.capabilities.filter((c) => own.has(c)));
+    this.granted = new Set(intersection(hello.capabilities, this.options.capabilities));
     this.peerFrameLimit = frameLimit(hello.maxFrameBytes);
     this.sessionSendAvailable = initialSessionCredit(this.peerFrameLimit);
     this.welcomed = true;

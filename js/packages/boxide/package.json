@@ -31,7 +31,10 @@
   "dependencies": {
     "@boxide/protocol-rbep": "workspace:*",
     "@boxide/remote-exec": "workspace:*",
-    "@boxide/remote-fs": "workspace:*"
+    "@boxide/remote-fs": "workspace:*",
+    "es-toolkit": "catalog:",
+    "pathe": "catalog:",
+    "std-env": "catalog:"
   },
   "devDependencies": {
     "@bufbuild/protobuf": "catalog:",

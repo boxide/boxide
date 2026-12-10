@@ -22,6 +22,9 @@ import {
   type StreamHandler,
 } from '@boxide/protocol-rbep';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
+import { errorMessageFrom } from '@moeru/std';
+import { uniq } from 'es-toolkit';
+import { isLinux, isWindows } from 'std-env';
 
 import { Errno, errnoOf, FsFailure } from './errno';
 import {
@@ -37,8 +40,6 @@ const ATTR_VALID_MS = 1000;
 /** Room left in a frame for everything but the payload of a read or a listing. */
 const FRAME_OVERHEAD = 4096;
 const SEP = Buffer.from(path.sep);
-
-const IS_WINDOWS = process.platform === 'win32';
 
 export interface FsHostOptions {
   /** Optional path rules to hide from lookup, directory listing, and tree prefetch (native addon). */
@@ -101,7 +102,7 @@ export const createRootResolver = (
  * the directory (safe on read-only mounts).
  */
 export const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Promise<boolean> => {
-  if (IS_WINDOWS) return false;
+  if (isWindows) return false;
   const base = path.basename(dir);
   const flipped = [...base]
     .map((ch) => {
@@ -119,13 +120,13 @@ export const isPathCaseSensitive = async (dir: string, dirStat: BigIntStats): Pr
       return true;
     }
   }
-  return process.platform === 'linux';
+  return isLinux;
 };
 
 /** The file capabilities this implementation can grant on this host (spec §7). */
 export const fsCapabilities = (): string[] => {
   const caps = ['fs', 'fs.write', 'fs.prefetch-tree', 'fs.resume'];
-  if (!IS_WINDOWS) {
+  if (!isWindows) {
     // NOTICE: Node's `fs` has no openat2/O_PATH, so confinement is by path
     // and no-follow opens only; `fs.strict-root` is never granted (spec §6.2).
     caps.push(
@@ -148,16 +149,22 @@ export const fsCapabilities = (): string[] => {
 
 function nativeFsCapabilities(addon: NativeBoxideAddon): string[] {
   const probed = addon.fsCapabilities(null);
-  const caps = new Set<string>(['fs', 'fs.write', 'fs.resume', ...probed.rbepCapabilities]);
-  if (!IS_WINDOWS) {
-    caps.add('fs.mode-bits');
-    caps.add('fs.unlink-open');
-    caps.add('fs.symlink-dangling');
-    // Session-level capability so mounts on case-sensitive volumes can advertise it;
-    // per-mount FsMounted.capabilities reports the mount's actual case sensitivity.
-    caps.add('fs.case-sensitive');
-  }
-  return [...caps];
+  return uniq([
+    'fs',
+    'fs.write',
+    'fs.resume',
+    ...probed.rbepCapabilities,
+    ...(isWindows
+      ? []
+      : [
+          'fs.mode-bits',
+          'fs.unlink-open',
+          'fs.symlink-dangling',
+          // Session-level capability so mounts on case-sensitive volumes can advertise it;
+          // per-mount FsMounted.capabilities reports the mount's actual case sensitivity.
+          'fs.case-sensitive',
+        ]),
+  ]);
 }
 
 function requiredCapabilityFor(request: FsRequest): string | undefined {
@@ -474,7 +481,7 @@ class NativeFsStream implements StreamHandler {
     } catch (error) {
       this.context.close(
         error instanceof Refusal ? error.code : StatusCode.NOT_FOUND,
-        error instanceof Error ? error.message : String(error),
+        errorMessageFrom(error) ?? String(error),
       );
     }
   }
@@ -550,7 +557,7 @@ class NativeFsStream implements StreamHandler {
         case: 'error',
         value: {
           errno: errnoOf(error),
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessageFrom(error) ?? String(error),
         },
       });
     }
@@ -608,7 +615,7 @@ class FsStream implements StreamHandler {
     } catch (error) {
       this.context.close(
         error instanceof Refusal ? error.code : StatusCode.NOT_FOUND,
-        error instanceof Error ? error.message : String(error),
+        errorMessageFrom(error) ?? String(error),
       );
     }
   }
@@ -656,7 +663,7 @@ class FsStream implements StreamHandler {
         case: 'error',
         value: {
           errno: errnoOf(error),
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessageFrom(error) ?? String(error),
         },
       };
     }
@@ -994,7 +1001,7 @@ const childPath = async (mount: Mount, parent: bigint, name: Uint8Array): Promis
     bytes.length === 0 ||
     bytes.includes(0) ||
     bytes.includes(0x2f) ||
-    (IS_WINDOWS && bytes.includes(0x5c)) ||
+    (isWindows && bytes.includes(0x5c)) ||
     bytes.equals(Buffer.from('.')) ||
     bytes.equals(Buffer.from('..'))
   ) {
@@ -1067,7 +1074,7 @@ const hostOpenFlags = (linux: number, writeback: boolean): number => {
   if (linux & LINUX.O_EXCL) flags |= constants.O_EXCL;
   if (linux & LINUX.O_APPEND && !writeback) flags |= constants.O_APPEND;
   // The last component is never followed (spec §6.2: confinement).
-  if (!IS_WINDOWS) flags |= constants.O_NOFOLLOW;
+  if (!isWindows) flags |= constants.O_NOFOLLOW;
   return flags;
 };
 

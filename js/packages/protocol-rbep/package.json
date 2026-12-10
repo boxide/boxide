@@ -28,7 +28,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@bufbuild/protobuf": "catalog:"
+    "@bufbuild/protobuf": "catalog:",
+    "@moeru/std": "catalog:",
+    "es-toolkit": "catalog:"
   },
   "devDependencies": {
     "tsdown": "catalog:",

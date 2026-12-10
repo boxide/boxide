@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 import {
   type ExecStart,
   Refusal,
@@ -14,8 +12,10 @@ import {
   FsHost,
   type NativeBoxideAddon,
 } from '@boxide/remote-fs';
+import { omitBy } from 'es-toolkit';
+import { basename } from 'pathe';
+import { isWindows } from 'std-env';
 
-const IS_WINDOWS = process.platform === 'win32';
 const DEFAULT_TERM_GRACE_MS = 5000;
 
 /**
@@ -87,23 +87,17 @@ const hasDisallowedCommandPath = (command: string): boolean =>
   command.includes('/') ||
   command.includes('\\') ||
   command.startsWith('.') ||
-  (IS_WINDOWS && command.includes(':'));
+  (isWindows && command.includes(':'));
 
 const normalizeCommandName = (command: string): string => {
   if (!command) return '';
-  const base = path.basename(command);
-  if (!IS_WINDOWS) return base;
+  const base = basename(command);
+  if (!isWindows) return base;
   return base.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
 };
 
-const sanitizeEnv = (env: Record<string, string>): Record<string, string> => {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (BLOCKED_ENV_VARS.has(key.toUpperCase())) continue;
-    clean[key] = value;
-  }
-  return clean;
-};
+const sanitizeEnv = (env: Record<string, string>): Record<string, string> =>
+  omitBy(env, (_value, key) => BLOCKED_ENV_VARS.has(key.toUpperCase()));
 
 /**
  * Serves reverse RBEP streams (`FsMount` and allowlisted `ExecStart`) on the
@@ -197,7 +191,7 @@ export class MirrorHost {
         if (!normalized || !this.allowedCommands.has(normalized)) {
           throw new Refusal(
             StatusCode.PERMISSION,
-            `command "${path.basename(rawCommand)}" is not allowed`,
+            `command "${basename(rawCommand)}" is not allowed`,
           );
         }
         let effectiveCwd = this.defaultExecCwd ?? '';

@@ -29,7 +29,9 @@
   },
   "dependencies": {
     "@boxide/protocol-rbep": "workspace:*",
-    "@bufbuild/protobuf": "catalog:"
+    "@bufbuild/protobuf": "catalog:",
+    "@moeru/std": "catalog:",
+    "std-env": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",

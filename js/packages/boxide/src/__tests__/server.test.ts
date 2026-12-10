@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
-import path from 'node:path';
 
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { delay } from 'es-toolkit';
+import { join } from 'pathe';
+import { isWindows } from 'std-env';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -30,7 +32,6 @@ import {
 } from '../index';
 import { TestClient } from './client';
 
-const IS_WINDOWS = process.platform === 'win32';
 const NATIVE_ADDON = tryLoadNativeAddonSync();
 
 let root: string;
@@ -45,14 +46,14 @@ const server = (opts?: {
     fs: {
       exclude: opts?.exclude,
       native: opts?.native ?? false,
-      resolveRoot: (bytes) => path.join(root, Buffer.from(bytes).toString()),
+      resolveRoot: (bytes) => join(root, Buffer.from(bytes).toString()),
       resumeMs: 5000,
     },
     implementation: { name: 'test-server', version: '0' },
   });
 
 beforeEach(async () => {
-  root = await mkdtemp(path.join(os.tmpdir(), 'executor-'));
+  root = await mkdtemp(join(os.tmpdir(), 'executor-'));
 });
 afterEach(async () => {
   await rm(root, { force: true, recursive: true });
@@ -159,7 +160,7 @@ describe('exec', () => {
     expect(client.output(id)).toContain('default-shell-ok');
   });
 
-  it.skipIf(IS_WINDOWS)('reports a signal only when one ended the process', async () => {
+  it.skipIf(isWindows)('reports a signal only when one ended the process', async () => {
     const client = new TestClient(server());
     await client.hello(['exec', 'exec.signals.posix', 'exec.pgroup']);
     const id = client.open({
@@ -190,8 +191,8 @@ describe('exec', () => {
     });
   });
 
-  it.runIf(IS_WINDOWS)('executes .cmd shims via cmd.exe on Windows', async () => {
-    const shimPath = path.join(root, 'echo-args.cmd');
+  it.runIf(isWindows)('executes .cmd shims via cmd.exe on Windows', async () => {
+    const shimPath = join(root, 'echo-args.cmd');
     await writeFile(shimPath, '@echo off\r\necho arg1=%~1 arg2=%~2\r\n');
     const client = new TestClient(server());
     await client.hello(['exec']);
@@ -247,7 +248,7 @@ describe('exec', () => {
       },
     });
     // Wait a tick for start() to reach await loadPty(), then close the stream.
-    await new Promise((r) => setTimeout(r, 20));
+    await delay(20);
     client.send(id, { case: 'close', value: { code: StatusCode.CANCELLED, message: 'cancelled' } });
     resolvePty({
       spawn: () => {
@@ -255,7 +256,7 @@ describe('exec', () => {
         throw new Error('should not be called');
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await delay(30);
     expect(spawnCalled).toBe(false);
   });
 
@@ -281,7 +282,7 @@ describe('exec', () => {
       id,
       (f) => f.body.case === 'execOutput' && f.body.value.body.case === 'stdout',
     );
-    await new Promise((r) => setTimeout(r, 300));
+    await delay(300);
     const sent = () => client.outputByteLength(id);
     // The session window is twice the client's frame limit (1 MiB).
     expect(sent()).toBeLessThanOrEqual(2 * 1024 * 1024);
@@ -316,7 +317,7 @@ describe('fs', () => {
   };
 
   it('looks up, reads and writes files by inode', async () => {
-    await writeFile(path.join(root, 'a.txt'), 'hello world');
+    await writeFile(join(root, 'a.txt'), 'hello world');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.write']);
     const { id, mounted } = await mount(client);
@@ -342,7 +343,7 @@ describe('fs', () => {
       value: { data: Buffer.from('WORLD'), fh, ino, offset: 6n },
     });
     await client.fs(id, { case: 'release', value: { fh, ino } });
-    expect(await readFile(path.join(root, 'a.txt'), 'utf8')).toBe('hello WORLD');
+    expect(await readFile(join(root, 'a.txt'), 'utf8')).toBe('hello WORLD');
 
     const again = await client.fs(id, { case: 'release', value: { fh, ino } });
     expect(again.case === 'error' && again.value.errno).toBe(Errno.EBADF);
@@ -362,8 +363,8 @@ describe('fs', () => {
     expect(mounted.maxIoBytes).toBeLessThan(1024 * 1024);
   });
 
-  it.skipIf(IS_WINDOWS)('gives two names of one file the same inode', async () => {
-    await writeFile(path.join(root, 'a'), 'x');
+  it.skipIf(isWindows)('gives two names of one file the same inode', async () => {
+    await writeFile(join(root, 'a'), 'x');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.write', 'fs.link']);
     const { id } = await mount(client);
@@ -404,8 +405,8 @@ describe('fs', () => {
   });
 
   it('pages a listing and continues a prefetch from what it did not reach', async () => {
-    for (const d of ['x', 'x/y', 'x/y/z']) await mkdir(path.join(root, d));
-    for (let i = 0; i < 10; i += 1) await writeFile(path.join(root, `f${i}`), '');
+    for (const d of ['x', 'x/y', 'x/y/z']) await mkdir(join(root, d));
+    for (let i = 0; i < 10; i += 1) await writeFile(join(root, `f${i}`), '');
     const client = new TestClient(server());
     await client.hello(['fs', 'fs.prefetch-tree']);
     const { id } = await mount(client, undefined, true);
@@ -430,7 +431,7 @@ describe('fs', () => {
   });
 
   it('resumes a mount with its inodes and handles after the session drops', async () => {
-    await writeFile(path.join(root, 'a'), 'kept');
+    await writeFile(join(root, 'a'), 'kept');
     const shared = server();
     const first = new TestClient(shared);
     await first.hello(['fs', 'fs.write', 'fs.resume']);
@@ -842,9 +843,9 @@ describe('fs (native wiring)', () => {
 
 describe.runIf(NATIVE_ADDON !== undefined)('fs (native addon)', () => {
   it('auto-enables NativeHostFs, advertises fs.watch, serves lookup/open/read, handles watchControl, and streams real OS watch events', async () => {
-    const trackedPath = path.join(root, 'tracked.txt');
+    const trackedPath = join(root, 'tracked.txt');
     await writeFile(trackedPath, 'initial-payload');
-    await writeFile(path.join(root, 'secret.env'), 'TOKEN=123');
+    await writeFile(join(root, 'secret.env'), 'TOKEN=123');
 
     // Omit `native` to verify ExecutorServer auto-loads the native addon by default.
     const nativeServer = new ExecutorServer({
@@ -852,7 +853,7 @@ describe.runIf(NATIVE_ADDON !== undefined)('fs (native addon)', () => {
       exec: { termGraceMs: 100 },
       fs: {
         exclude: ['secret.env'],
-        resolveRoot: (bytes) => path.join(root, Buffer.from(bytes).toString()),
+        resolveRoot: (bytes) => join(root, Buffer.from(bytes).toString()),
         resumeMs: 5000,
       },
       implementation: { name: 'test-native-server', version: '0' },
@@ -913,7 +914,7 @@ describe.runIf(NATIVE_ADDON !== undefined)('fs (native addon)', () => {
     expect(ctrl.case).toBe('ok');
 
     // Allow the OS watcher to arm, then perform an external host write.
-    await new Promise((r) => setTimeout(r, 80));
+    await delay(80);
     await writeFile(trackedPath, 'updated-externally');
 
     const eventFrame = await client.until(
