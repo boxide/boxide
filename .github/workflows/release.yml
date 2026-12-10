@@ -1,0 +1,86 @@
+# Automated releases with `release-plz` + `bumpp`:
+#   - Pushes to `main` open/update the Release PR via `release-plz`, then run
+#     `bumpp` (`bump.config.ts`) to sync `package.json` and `js/packages/*`.
+#   - Merging the Release PR cuts the `vX.Y.Z` tag and publishes the GitHub Release.
+#
+# NOTICE(github-actions-pr): Configure `vars.RELEASE_PLZ_APP_ID` and
+# `secrets.RELEASE_PLZ_APP_PRIVATE_KEY` (falling back to `GITHUB_TOKEN`) so
+# `on: pull_request` checks (`check.yml`) run automatically on Release PRs.
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-plz:
+    name: release-plz
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        if: ${{ vars.RELEASE_PLZ_APP_ID != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Cut tag and GitHub Release
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Maintain Release PR
+        id: release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Sync JS packages with bumpp on Release PR
+        env:
+          PR_JSON: ${{ steps.release-pr.outputs.pr }}
+        run: |
+          set -euo pipefail
+          branch="$(jq -r '.head_branch // empty' <<< "${PR_JSON:-"{}"}")"
+          if [[ -z "${branch}" ]] && git ls-remote --exit-code --heads origin release-plz-main >/dev/null 2>&1; then
+            branch="release-plz-main"
+          fi
+          [[ -n "${branch}" ]] || exit 0
+
+          git fetch origin "${branch}:refs/remotes/origin/${branch}"
+          git checkout -B "${branch}" "origin/${branch}"
+          pnpm install --frozen-lockfile
+          version="$(node -e "import { readFileSync } from 'node:fs'; import { parse } from '@decimalturn/toml-patch'; console.log(parse(readFileSync('Cargo.toml', 'utf8')).workspace.package.version)")"
+          pnpm exec bumpp "${version}" --no-commit --no-tag --no-push --yes
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json js/packages/*/package.json Cargo.toml
+            git commit -m "chore(release): sync js package versions to ${version}"
+            git push origin "HEAD:${branch}"
+          fi

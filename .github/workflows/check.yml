@@ -77,6 +77,9 @@ jobs:
 
       - run: pnpm lint
 
+      - name: Check Cargo/JS version lockstep
+        run: node scripts/check-version-lockstep.mjs
+
   proto:
     name: proto
     runs-on: ubuntu-24.04
