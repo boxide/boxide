@@ -1,17 +1,15 @@
 # Publish Rust workspace crates (`boxide-proto`, `boxide-rbep`, `boxide-exec`,
 # `boxide-fs`) to crates.io from an immutable `v*` release tag.
+# Invoked exclusively by `.github/workflows/release.yml` via `workflow_call`.
 name: Release crates
 
 on:
   workflow_call:
     inputs:
       tag:
-        description: Immutable release tag to publish (e.g. v0.1.3)
+        description: Immutable release tag to publish (e.g. v0.1.4)
         required: true
         type: string
-  push:
-    tags:
-      - 'v*'
 
 permissions:
   contents: read
@@ -24,26 +22,19 @@ jobs:
     name: Publish crates.io packages
     runs-on: ubuntu-24.04
     steps:
-      - name: Resolve tag input
+      - name: Validate tag format
         id: tag
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          else
-            tag=""
-          fi
-          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Release tag must be a v-prefixed semantic version (got '${tag}')." >&2
+          if [[ ! "${INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must be a v-prefixed semantic version (got '${INPUT_TAG}')." >&2
             exit 1
           fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "ref=refs/tags/${tag}" >> "$GITHUB_OUTPUT"
+          echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/${INPUT_TAG}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
         with:
