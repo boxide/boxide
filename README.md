@@ -1,36 +1,99 @@
 # boxide
 
-Rust + pnpm monorepo for **RBEP v1** (Remote Boxide Exec Protocol): full-duplex framed session multiplexing (`boxide-rbep`), cross-platform PTY/pipe execution (`boxide-exec`), native cross-platform host filesystem & Linux FUSE3 client (`boxide-fs`), Node.js / Bun `napi-rs` bindings (`boxide-napi`), and the TypeScript SDK (`boxide`).
+**High-performance lazy filesystem with FUSE3 over any network transport**, plus multiplexed PTY/process execution — built in Rust for **Linux, macOS, and Windows**, with TypeScript and `napi-rs` bindings (**RBEP v1**).
 
-## Repository Layout
+- **Cross-platform (Linux, macOS, Windows).** Native host filesystem servers (`HostFs`), root/path confinement, and PTY/pipe process hosting run on all three operating systems, paired with a Linux FUSE3 client mount.
+- **Lazy filesystem over any network transport.** Mount a host directory into Linux over TCP, Unix sockets, vsock, SSH, gRPC, or RBEP v1 — no upfront copy, no virtiofs/NFS/SSHFS dependency.
+- **Multiplexed PTY & process host on the same connection.** Run concurrent exec/PTY and filesystem streams over one credit-flow-controlled session, with bounded output replay, VT100 screen redraw, multi-seat resize arbitration, detach/reattach, and capacity pools.
 
-```text
-boxide/
-├── proto/
-│   ├── buf.yaml                       # Buf lint & breaking-change config
-│   ├── buf.gen.yaml                   # TypeScript codegen template
-│   └── rbep/v1/                       # RBEP v1 Protobuf schemas (session, exec, fs, fs_event)
-├── crates/
-│   ├── boxide-proto/                  # Generated Rust wire types (`prost`)
-│   ├── boxide-rbep/                   # Full-duplex RBEP v1 session multiplexer (odd/even streams, Credit flow control)
-│   │   └── examples/executor-server.rs # Minimal native Rust PTY + HostFs server example
-│   ├── boxide-exec/                   # Cross-platform PTY & pipe process host (replay, detach, VT100 screen)
-│   ├── boxide-fs/                     # Cross-platform HostFs server, watcher, cache stack, and Linux FUSE3 client
-│   └── boxide-napi/                   # Native N-API addon (`cdylib`) exposing `NativeHostFs`
-├── js/
-│   ├── examples/executor-server.mjs   # Minimal Node.js RBEP v1 ExecutorServer example
-│   └── packages/
-│       ├── protocol-rbep/             # `@boxide/protocol-rbep` — runtime-agnostic RBEP v1 protocol & wire types
-│       ├── remote-exec/               # `@boxide/remote-exec` — host process & PTY execution runtime
-│       ├── remote-fs/                 # `@boxide/remote-fs` — host filesystem server & native addon types
-│       └── boxide/                    # `boxide` — umbrella package (`ExecutorServer`, `MirrorHost`)
-└── docs/
-    └── fs-architecture.md             # `boxide-fs` module layout, API facade, and caching design
+> [!NOTE]
+> `boxide` is experimental (0.1.x). Wire schemas and APIs may change between minor releases.
+
+## Table of Contents
+
+- [How it works](#how-it-works)
+- [Filesystem optimizations](#filesystem-optimizations)
+- [Benchmarks](#benchmarks)
+- [Platform support](#platform-support)
+- [Crates and packages](#crates-and-packages)
+- [Quickstart](#quickstart)
+- [Development](#development)
+- [License](#license)
+
+## How it works
+
+```mermaid
+flowchart LR
+  App["Workload / Sandbox"] --> Fuse["Linux FUSE3 + Cache Stack (boxide-fs::client)"]
+  Fuse --> Client["RBEP v1 Session (boxide-rbep / @boxide/protocol-rbep)"]
+  Client <-->|"Any transport (TCP / Unix / vsock / SSH)"| Host["RBEP v1 Session"]
+  Host --> Exec["PTY & Pipe Host (boxide-exec / @boxide/remote-exec)"]
+  Host --> Fs["HostFs + Watcher (boxide-fs::server / @boxide/remote-fs + boxide-napi)"]
 ```
 
-## Quickstart (Reference Examples)
+## Filesystem optimizations
 
-### Native Rust Executor Server (full native PTY + `HostFs`)
+- **Lazy on-demand access:** Mounts immediately without copying the tree; files and metadata are fetched on demand over any byte or message transport.
+- **Compound RPCs & `PrefetchTree`:** Warms directory subtrees and small files in batched round trips instead of chatty `lookup`/`open`/`read`/`release` sequences.
+- **Layered cache stack:** Combines kernel attr/dentry caches with user-space `MetadataCache` (singleflight + sequence fencing), `NegativeCache`, `DirCache`, and `SmallFileCache`.
+- **Push-based invalidation (`fs.watch`):** Cross-platform `HostFsWatcher` (with `SelfEchoFilter` and debounce) pushes `FsEventBatch` invalidations, extending `SmallFileCache` TTL from 5 s to 300 s so repeated small-file reads hit local memory with zero remote RTTs.
+- **Streaming I/O pipelines:** 2-stage adaptive sequential `Prefetcher` for reads and per-handle `WriteBehind` with flush barriers for writes.
+- **Hybrid `/tmp` overlay:** On Linux FUSE3 mounts, Unix domain sockets, named pipes, and `.so`/`.node` shared libraries stay on local tmpfs instead of crossing FUSE RPCs.
+- **Native OS backends:** `openat2` + `F_OFD_*` on Linux, `openat` + `O_NOFOLLOW` + dir-FD LRU on macOS/BSD, and `FILE_SHARE_DELETE` + `POSIX_SEMANTICS` + NTFS FileId on Windows — behind `RootPolicy` confinement and hardlink-aware, fail-closed `PathPolicy` rules.
+- **Composable & transport-agnostic:** Tower-style `FsBackend` / `FsLayer` middleware and symmetric `FsTransport` (`ChannelTransport`, `StreamTransport`) decouple the engine from any single network stack.
+
+See [`docs/fs-architecture.md`](docs/fs-architecture.md) for the full `boxide-fs` module layout and caching design.
+
+## Benchmarks
+
+Measured on GitHub Actions `ubuntu-latest` with live `/dev/fuse` via `cargo run --release -p boxide-rbep --example bench`:
+
+| Benchmark | Result |
+| :--- | ---: |
+| `rbep_exec_rtt_median` (RBEP exec round trip) | ~0.95 ms |
+| `hostfs_lookup_200_avg` (`HostFs` lookup) | ~2.3 µs |
+| `hostfs_read_200x4k` (`HostFs` 200 × 4 KiB reads) | ~1.1 ms |
+| `hostfs_seq_read_16m` (`HostFs` 16 MiB sequential read) | ~12.1 GB/s |
+| `hostfs_seq_write_8m` (`HostFs` 8 MiB sequential write) | ~7.2 GB/s |
+| `fuse3_readdir_200` (FUSE3 200-entry dir, cold → warm) | ~1.3 ms → ~0.05 ms |
+| `fuse3_stat_200_warm_avg` (FUSE3 warm `stat`) | ~1.5 µs |
+| `fuse3_read_200x4k` (FUSE3 200 × 4 KiB reads, cold → warm) | ~37 ms → ~18 ms |
+| `fuse3_seq_read_16m` (FUSE3 16 MiB sequential read, cold → warm) | ~1.1 GB/s → ~1.8 GB/s |
+
+## Platform support
+
+| Component | Linux | macOS | Windows |
+| :--- | :---: | :---: | :---: |
+| `HostFs` server, `PathPolicy`, `RootPolicy`, `fs.watch` | Native (`openat2`) | Native (`openat`) | Native (Win32 / NTFS) |
+| `boxide-fs` RPC client & cache stack | Yes | Yes | Yes |
+| `boxide-fs` FUSE3 mount (`boxide-fs::client`) | Yes (`/dev/fuse`) | — | — |
+| `boxide-exec` PTY & pipe host | Yes | Yes | Yes |
+| `boxide-rbep` & TypeScript / `napi-rs` SDK | Yes | Yes | Yes |
+
+## Crates and packages
+
+### Rust (`crates/`)
+
+| Crate | Path | Role |
+| :--- | :--- | :--- |
+| `boxide-fs` | [`crates/boxide-fs/`](crates/boxide-fs/) | Lazy remote FS engine: `HostFs`, policies, watcher, RPC client, caches, and Linux FUSE3 mount |
+| `boxide-rbep` | [`crates/boxide-rbep/`](crates/boxide-rbep/) | Full-duplex framed RBEP v1 session multiplexer with `Credit` flow control |
+| `boxide-exec` | [`crates/boxide-exec/`](crates/boxide-exec/) | Cross-platform PTY & pipe process host (replay, detach, VT100 screen, capacity pools) |
+| `boxide-proto` | [`crates/boxide-proto/`](crates/boxide-proto/) | Generated `prost` wire types for `rbep.v1` |
+| `boxide-napi` | [`crates/boxide-napi/`](crates/boxide-napi/) | `napi-rs` native addon exposing `NativeHostFs` to Node.js / Bun |
+
+### TypeScript (`js/packages/`)
+
+| Package | Path | Role |
+| :--- | :--- | :--- |
+| `boxide` | [`js/packages/boxide/`](js/packages/boxide/) | Umbrella SDK (`@boxide/*` + `ExecutorServer` + `MirrorHost`) |
+| `@boxide/remote-fs` | [`js/packages/remote-fs/`](js/packages/remote-fs/) | Host filesystem server (`FsHost`) and optional `boxide-napi` native loader |
+| `@boxide/remote-exec` | [`js/packages/remote-exec/`](js/packages/remote-exec/) | Host process & PTY execution runtime (`ExecHost`) |
+| `@boxide/protocol-rbep` | [`js/packages/protocol-rbep/`](js/packages/protocol-rbep/) | Runtime-agnostic RBEP v1 framing, sessions, and Protobuf types |
+
+## Quickstart
+
+### Rust executor server
 
 ```sh
 cargo run -p boxide-rbep --example executor-server -- \
@@ -38,20 +101,20 @@ cargo run -p boxide-rbep --example executor-server -- \
   --listen 127.0.0.1:17788
 ```
 
-### Node.js Executor Server
+### Node.js executor server
 
 ```sh
-pnpm build
+pnpm install && pnpm build
 node js/examples/executor-server.mjs --root /tmp/boxide-dir --port 17788
 ```
 
-## Performance & Caching Notes
+### Benchmark (including Linux FUSE3 when `/dev/fuse` is available)
 
-- **FUSE3 client (`boxide-fs::client`)**: combines kernel attribute/dentry caches with user-space `MetadataCache`, `NegativeCache`, `DirCache`, `SmallFileCache`, adaptive `Prefetcher` (clamped to `FsMounted.max_io_bytes`), and `WriteBehind`.
-- **Server-side watcher (`fs.watch`) & concurrency**: production Rust servers should serve file streams through `HostFs::serve_stream`, which dispatches `FsRequest` concurrently and runs `HostFsWatcher` to push unsolicited `FsEventBatch` invalidations. With `fs.watch` active, FUSE3 clients raise `SmallFileCache` TTL from 5 s to 300 s and serve repeated small-file reads from local memory with zero remote `open`/`release` RTTs.
-- The minimal `examples/executor-server.rs` intentionally omits `HostFsWatcher` (and strips `fs.watch` from `FsMounted`) for readability.
+```sh
+cargo run --release -p boxide-rbep --example bench
+```
 
-## Development & Verification
+## Development
 
 ```sh
 # Rust
@@ -60,13 +123,11 @@ cargo clippy --workspace --tests --examples -- -D warnings
 cargo test --workspace
 
 # TypeScript
-pnpm build
-pnpm test:js
-pnpm lint
+pnpm build && pnpm test:js && pnpm lint
+node scripts/check-version-lockstep.mjs
 
 # Protobuf
-just proto-lint
-just proto-gen
+just proto-lint && just proto-gen
 ```
 
 ## License
