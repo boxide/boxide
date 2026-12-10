@@ -21,7 +21,7 @@ const MAX_EPOCH_LOG_BYTES: u64 = 256 * 1024;
 
 /// Creates the epoch log file as world-writable (`0o666` on Unix) so non-root
 /// guest processes can append to it after routed commands finish.
-pub(crate) fn init_exec_epoch_at(path: &Path) {
+pub fn init_exec_epoch_at(path: &Path) {
   if let Some(parent) = path.parent() {
     let _ = std::fs::create_dir_all(parent);
   }
@@ -36,7 +36,7 @@ pub(crate) fn init_exec_epoch_at(path: &Path) {
 
 /// Appends a routed command record (`<executor>\t<cwd>\n`) to the epoch log.
 /// Best-effort: never fails the command.
-pub(crate) fn record_exec_epoch_at(path: &Path, executor: &str, cwd: &str) {
+pub fn record_exec_epoch_at(path: &Path, executor: &str, cwd: &str) {
   let clean_exec = sanitize_field(executor);
   let clean_cwd = sanitize_field(cwd);
   let line = format!("{clean_exec}\t{clean_cwd}\n");

@@ -282,3 +282,69 @@ async fn repro_f13_reconnect_survives_early_fs_events_before_mounted() {
   assert!(matches!(stat, Ok(Ok(_))), "statfs after reconnect failed: {stat:?}");
   assert_eq!(attempts.load(Ordering::SeqCst), 1, "early FsEventBatch before FsMounted tore down reconnect attempt 0 and forced retries!");
 }
+
+#[tokio::test]
+async fn rpc_client_cancel_aborts_reconnect_immediately() {
+  let (req_tx, mut req_rx) = mpsc::channel::<FsRequest>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(8);
+
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_for_conn = Arc::clone(&attempts);
+  let first_attempt_seen = Arc::new(tokio::sync::Notify::new());
+  let first_attempt_notify = Arc::clone(&first_attempt_seen);
+
+  let connector: SessionConnector = Arc::new(move || {
+    let attempts = Arc::clone(&attempts_for_conn);
+    let notify = Arc::clone(&first_attempt_notify);
+    Box::pin(async move {
+      attempts.fetch_add(1, Ordering::SeqCst);
+      notify.notify_one();
+      Err(Error::Protocol("temporary outage".into()))
+    })
+  });
+
+  // Use a long reconnect window so cancellation must abort immediately rather
+  // than waiting for the window to expire.
+  let client = FsClient::with_connector(req_tx, ReceiverStream::new(resp_rx), connector, Duration::from_secs(60));
+
+  // Trigger disconnect -> enters reconnect loop.
+  tokio::spawn(async move {
+    let _req = req_rx.recv().await.unwrap();
+    drop(resp_tx);
+  });
+  assert_eq!(client.statfs(1).await.unwrap_err(), EIO);
+
+  // Wait for the first reconnect attempt, then cancel as on FsForceUnmount.
+  tokio::time::timeout(Duration::from_secs(2), first_attempt_seen.notified()).await.expect("expected reconnect loop to start");
+
+  let start = std::time::Instant::now();
+  client.cancel();
+  tokio::time::timeout(Duration::from_secs(1), client.cancelled()).await.expect("cancel() must terminate reconnect loop immediately");
+  assert!(start.elapsed() < Duration::from_secs(1));
+  assert!(client.is_cancelled());
+  assert_eq!(client.statfs(2).await.unwrap_err(), EIO);
+}
+
+#[tokio::test]
+async fn rpc_client_cancel_before_disconnect_skips_reconnect_entirely() {
+  let (req_tx, _req_rx) = mpsc::channel::<FsRequest>(8);
+  let (resp_tx, resp_rx) = mpsc::channel::<boxide_fs::Result<FsResponse>>(8);
+
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_for_conn = Arc::clone(&attempts);
+  let connector: SessionConnector = Arc::new(move || {
+    attempts_for_conn.fetch_add(1, Ordering::SeqCst);
+    Box::pin(async move { Err(Error::Protocol("should never be called".into())) })
+  });
+
+  let client = FsClient::with_connector(req_tx, ReceiverStream::new(resp_rx), connector, Duration::from_secs(60));
+
+  // Explicit cancel (e.g. server-initiated FsForceUnmount) followed by stream drop.
+  client.cancel();
+  drop(resp_tx);
+
+  tokio::time::timeout(Duration::from_secs(1), client.cancelled()).await.expect("expected immediate cancellation");
+  // Give the background loop a moment to exit and confirm zero reconnect attempts.
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  assert_eq!(attempts.load(Ordering::SeqCst), 0);
+}

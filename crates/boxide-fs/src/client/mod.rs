@@ -13,7 +13,7 @@ mod fuse;
 mod rpc;
 
 pub use config::{CacheConfig, MountOptions};
-pub use exec_epoch::EXEC_EPOCH_PATH;
+pub use exec_epoch::{EXEC_EPOCH_PATH, init_exec_epoch_at, record_exec_epoch_at};
 #[cfg(target_os = "linux")]
 pub use fuse::{BoxideFs, MountGuard, spawn_mount};
 pub use rpc::{ConnectedSession, DEFAULT_RECONNECT_WINDOW, FsClient, FsRpcClient, SessionConnector, SessionResponseStream};

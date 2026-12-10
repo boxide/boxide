@@ -81,11 +81,12 @@ pub(super) async fn run_session_loop(
   loop {
     let disconnect_reason = loop {
       let item = tokio::select! {
-        item = rx.next() => item,
+        biased;
         () = cancel.cancelled() => {
           fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
           return;
         }
+        item = rx.next() => item,
       };
       match item {
         Some(Ok(resp)) => {
@@ -120,6 +121,11 @@ pub(super) async fn run_session_loop(
       fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
       return;
     };
+
+    if cancel.is_cancelled() {
+      fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
+      return;
+    }
 
     tracing::warn!("fs session lost ({disconnect_reason}); reconnecting for up to {:?}", cfg.window);
     begin_reconnect(&pending, &state_tx, EIO);
@@ -158,6 +164,7 @@ async fn reconnect_session(cfg: &ReconnectConfig, cancel: &CancellationToken) ->
     let attempt_timeout = remaining.min(RECONNECT_ATTEMPT_TIMEOUT);
 
     let outcome = tokio::select! {
+      biased;
       () = cancel.cancelled() => return None,
       res = tokio::time::timeout(attempt_timeout, attempt_reconnect(cfg)) => {
         match res {
@@ -166,6 +173,9 @@ async fn reconnect_session(cfg: &ReconnectConfig, cancel: &CancellationToken) ->
         }
       }
     };
+    if cancel.is_cancelled() {
+      return None;
+    }
 
     match outcome {
       AttemptResult::Connected(tx, rx) => return Some((tx, rx)),
@@ -181,6 +191,7 @@ async fn reconnect_session(cfg: &ReconnectConfig, cancel: &CancellationToken) ->
     }
     let sleep_for = delay.min(deadline - now);
     tokio::select! {
+      biased;
       () = cancel.cancelled() => return None,
       () = tokio::time::sleep(sleep_for) => {}
     }

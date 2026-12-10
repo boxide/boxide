@@ -62,7 +62,7 @@ impl Drop for MountGuard {
 fn build_mount_config(config: &MountOptions, allow_other: bool) -> Config {
   let mut cfg = Config::default();
   cfg.mount_options = vec![
-    MountOption::FSName("boxide-fs".to_owned()),
+    MountOption::FSName(config.fs_name.clone()),
     MountOption::DefaultPermissions,
     if config.writable {
       MountOption::RW
@@ -231,4 +231,18 @@ pub async fn spawn_mount(client: Arc<FsClient>, mounted: FsMounted, mut config: 
     cancel: guard_cancel,
     task,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn build_mount_config_uses_configured_fs_name() {
+    let default_cfg = build_mount_config(&MountOptions::new("/mnt/work"), true);
+    assert!(default_cfg.mount_options.contains(&MountOption::FSName("boxide-fs".to_owned())));
+
+    let custom_cfg = build_mount_config(&MountOptions::new("/mnt/work").fs_name("custom-fs"), false);
+    assert!(custom_cfg.mount_options.contains(&MountOption::FSName("custom-fs".to_owned())));
+  }
 }

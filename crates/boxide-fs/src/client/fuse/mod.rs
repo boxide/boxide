@@ -42,7 +42,7 @@ use crate::client::cache::negative::{DEFAULT_CAPACITY, NegativeCache};
 use crate::client::cache::prefetch::Prefetcher;
 use crate::client::cache::small_file::{SMALL_FILE_CACHE_MAX_BYTES, SmallFileCache};
 use crate::client::cache::write_behind::WriteBehind;
-use crate::client::exec_epoch::{EXEC_EPOCH_PATH, ExecEpochCursor};
+use crate::client::exec_epoch::ExecEpochCursor;
 use crate::client::rpc::FsClient;
 use crate::lock_table::LockTable;
 use crate::sync::lock;
@@ -89,12 +89,14 @@ impl BoxideFs {
   pub fn new(client: Arc<FsClient>, config: MountOptions) -> Self {
     let last_epoch = AtomicU64::new(client.session_epoch());
     let exec_epoch =
-      ExecEpochCursor::with_source(EXEC_EPOCH_PATH, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
+      ExecEpochCursor::with_source(&config.exec_epoch_path, &config.executor, &config.target, Some(&config.source), config.case_insensitive);
     let prefetcher = Arc::new(Prefetcher::with_max_request_size(Arc::clone(&client), config.cache.max_io_bytes as usize));
     let write_behind = WriteBehind::new(Arc::clone(&client));
     let neg_cache = Arc::new(NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.cache.negative_ttl, config.case_insensitive));
     let meta_cache = Arc::new(MetadataCache::new(DEFAULT_LOOKUP_CAPACITY, DEFAULT_ATTR_CAPACITY, config.case_insensitive));
-    let hybrid_tmp = config.hybrid_tmp.as_ref().map(|backing_dir| HybridTmpOverlay::new(backing_dir.clone(), config.uid, config.gid));
+    let hybrid_tmp = config.hybrid_tmp.as_ref().map(|backing_dir| {
+      HybridTmpOverlay::with_local_prefixes(backing_dir.clone(), config.uid, config.gid, config.hybrid_tmp_local_prefixes.clone())
+    });
     Self {
       client,
       config,

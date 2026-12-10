@@ -7,10 +7,11 @@
 //!   anywhere under `/tmp` stay actor-local with stable synthetic FUSE inodes
 //!   so Linux `bind(2)`/`connect(2)` resolve against the same kernel VFS inode
 //!   without crossing FUSE RPCs.
-//! - Actor-private top-level prefixes (`cc-socks`, `boxide-paste`, `boxide-*`,
-//!   `.bun-*`) and extracted Linux shared libraries (`*.so`, `*.so.<ver>`,
-//!   `*.node`) live entirely on the actor's local backing directory
-//!   (`/run/boxide/tmp-local` or the driver's per-run `tmp-local`), avoiding WAN
+//! - Actor-private top-level prefixes (`cc-socks`, `.bun-*`, plus any
+//!   caller-configured patterns from `MountOptions::hybrid_tmp_local_prefixes`)
+//!   and extracted Linux shared libraries (`*.so`, `*.so.<ver>`, `*.node`)
+//!   live entirely on the actor's local backing directory (for example
+//!   `/run/boxide/tmp-local` or a custom `hybrid_tmp_dir`), avoiding WAN
 //!   traffic and keeping actor-internal runtime state out of the user's host
 //!   `/private/tmp`.
 
@@ -18,7 +19,8 @@ mod policy;
 
 #[cfg(test)]
 use policy::DEFAULT_BACKING_DIR;
-pub(crate) use policy::{HYBRID_LOCAL_FH_BIT, LocalAttr, LocalDirEntry, LocalKind, RenameOutcome, is_local_prefix};
+use policy::is_local_prefix;
+pub(crate) use policy::{HYBRID_LOCAL_FH_BIT, LocalAttr, LocalDirEntry, LocalKind, RenameOutcome};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -61,6 +63,7 @@ struct HybridState {
 
 /// Thread-safe local-socket and actor-prefix overlay for a hybrid `/tmp` mount.
 pub(crate) struct HybridTmpOverlay {
+  local_prefixes: Vec<String>,
   state: Mutex<HybridState>,
 }
 
@@ -176,9 +179,18 @@ impl HybridState {
 
 impl HybridTmpOverlay {
   /// Creates a new overlay backed by `backing_root` (lazily created on first
-  /// local file/directory creation).
+  /// local file/directory creation) with no extra custom local prefixes.
+  #[cfg(test)]
   pub(crate) fn new(backing_root: PathBuf, uid: u32, gid: u32) -> Self {
+    Self::with_local_prefixes(backing_root, uid, gid, Vec::new())
+  }
+
+  /// Creates a new overlay backed by `backing_root` (lazily created on first
+  /// local file/directory creation) and additional caller-configured local
+  /// top-level prefix patterns.
+  pub(crate) fn with_local_prefixes(backing_root: PathBuf, uid: u32, gid: u32, local_prefixes: Vec<String>) -> Self {
     Self {
+      local_prefixes,
       state: Mutex::new(HybridState {
         backing_root,
         backing_ready: false,
@@ -191,6 +203,10 @@ impl HybridTmpOverlay {
         handles: HashMap::new(),
       }),
     }
+  }
+
+  fn is_local_prefix(&self, name: &str) -> bool {
+    is_local_prefix(name, &self.local_prefixes)
   }
 
   /// True when `ino` belongs to this local overlay.
@@ -206,7 +222,7 @@ impl HybridTmpOverlay {
   /// True when an operation targeting `(parent, name)` must stay local instead
   /// of forwarding to the executor's `FsService`.
   pub(crate) fn should_route_local(&self, parent: u64, name: &str) -> bool {
-    if Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name)) {
+    if Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name)) {
       return true;
     }
     let state = lock(&self.state);
@@ -227,7 +243,7 @@ impl HybridTmpOverlay {
     {
       return state.node_attr(node).map(Some);
     }
-    if Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name)) {
+    if Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name)) {
       return Err(errno::ENOENT);
     }
     Ok(None)
@@ -296,7 +312,7 @@ impl HybridTmpOverlay {
     } else if ftype == mode_bits::S_IFIFO {
       LocalKind::NamedPipe
     } else if ftype == mode_bits::S_IFREG || ftype == 0 {
-      if !(Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name))) {
+      if !(Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name))) {
         return Err(errno::ENOSYS);
       }
       let dir = state.parent_backing_dir(parent)?;
@@ -487,7 +503,7 @@ impl HybridTmpOverlay {
     validate_name(name)?;
     let mut state = lock(&self.state);
     let Some(&ino) = state.children.get(&parent).and_then(|m| m.get(name)) else {
-      if Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name)) {
+      if Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name)) {
         return Err(errno::ENOENT);
       }
       return Ok(false);
@@ -517,7 +533,7 @@ impl HybridTmpOverlay {
     validate_name(name)?;
     let mut state = lock(&self.state);
     let Some(&ino) = state.children.get(&parent).and_then(|m| m.get(name)) else {
-      if Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name)) {
+      if Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name)) {
         return Err(errno::ENOENT);
       }
       return Ok(false);
@@ -553,8 +569,8 @@ impl HybridTmpOverlay {
     validate_name(new_name)?;
     let mut state = lock(&self.state);
     let src_local = state.children.get(&parent).and_then(|m| m.get(name).copied());
-    let src_in_local_ns = Self::is_local_ino(parent) || (parent == ROOT_INO && is_local_prefix(name));
-    let dst_in_local_ns = Self::is_local_ino(new_parent) || (new_parent == ROOT_INO && is_local_prefix(new_name));
+    let src_in_local_ns = Self::is_local_ino(parent) || (parent == ROOT_INO && self.is_local_prefix(name));
+    let dst_in_local_ns = Self::is_local_ino(new_parent) || (new_parent == ROOT_INO && self.is_local_prefix(new_name));
 
     let Some(src_ino) = src_local else {
       if src_in_local_ns {
@@ -630,7 +646,7 @@ impl HybridTmpOverlay {
     let dir = state.parent_backing_dir(parent)?;
     let ino = state.alloc_ino();
     let dst_path = dir.join(name);
-    let tmp_path = dir.join(format!(".boxide-migrate-{ino:x}"));
+    let tmp_path = dir.join(format!(".tmp-migrate-{ino:x}"));
     let write_res = (|| -> std::io::Result<()> {
       let mut file = OpenOptions::new().create_new(true).write(true).mode(u32::from(perm & 0o7777)).open(&tmp_path)?;
       use std::io::Write as _;
@@ -712,25 +728,48 @@ mod tests {
   // libraries on the actor's local backing directory.
   #[test]
   fn local_prefix_classification_matches_actor_private_names() {
-    assert!(is_local_prefix("cc-socks"));
-    assert!(is_local_prefix("boxide-paste"));
-    assert!(is_local_prefix("boxide-proxy-123"));
-    assert!(is_local_prefix(".bun-1000-73b412e2ff3bc470.so"));
-    assert!(is_local_prefix(".bun-1000-71b650bef1b3e52c.node"));
-    assert!(is_local_prefix(".bun-1000-cache"));
-    assert!(is_local_prefix(".6b5a044e09bfc2f0-0.so"));
-    assert!(is_local_prefix(".6958303271f94817-2.node"));
-    assert!(is_local_prefix("addon.node"));
-    assert!(is_local_prefix("libopentui.so"));
-    assert!(is_local_prefix("libfoo.so.1.2"));
-    assert!(!is_local_prefix(".so"));
-    assert!(!is_local_prefix(".node"));
-    assert!(!is_local_prefix("notes.so.txt"));
-    assert!(!is_local_prefix("notes.node.txt"));
-    assert!(!is_local_prefix("foo.socket"));
-    assert!(!is_local_prefix("ordinary.txt"));
-    assert!(!is_local_prefix("claude-1000"));
-    assert!(!is_local_prefix("tmp-work"));
+    assert!(is_local_prefix("cc-socks", &[]));
+    assert!(!is_local_prefix("boxide-paste", &[]));
+    assert!(!is_local_prefix("boxide-proxy-123", &[]));
+    assert!(is_local_prefix(".bun-1000-73b412e2ff3bc470.so", &[]));
+    assert!(is_local_prefix(".bun-1000-71b650bef1b3e52c.node", &[]));
+    assert!(is_local_prefix(".bun-1000-cache", &[]));
+    assert!(is_local_prefix(".6b5a044e09bfc2f0-0.so", &[]));
+    assert!(is_local_prefix(".6958303271f94817-2.node", &[]));
+    assert!(is_local_prefix("addon.node", &[]));
+    assert!(is_local_prefix("libopentui.so", &[]));
+    assert!(is_local_prefix("libfoo.so.1.2", &[]));
+    assert!(!is_local_prefix(".so", &[]));
+    assert!(!is_local_prefix(".node", &[]));
+    assert!(!is_local_prefix("notes.so.txt", &[]));
+    assert!(!is_local_prefix("notes.node.txt", &[]));
+    assert!(!is_local_prefix("foo.socket", &[]));
+    assert!(!is_local_prefix("ordinary.txt", &[]));
+    assert!(!is_local_prefix("claude-1000", &[]));
+    assert!(!is_local_prefix("tmp-work", &[]));
+
+    let custom = vec!["app-paste".to_owned(), "app-*".to_owned()];
+    assert!(is_local_prefix("app-paste", &custom));
+    assert!(is_local_prefix("app-proxy-123", &custom));
+    assert!(!is_local_prefix("app", &custom));
+    assert!(!is_local_prefix("boxide-paste", &custom));
+  }
+
+  #[test]
+  fn custom_local_prefixes_route_overlay_entries_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay =
+      HybridTmpOverlay::with_local_prefixes(dir.path().to_path_buf(), 1000, 1000, vec!["app-paste".to_owned(), "app-worker-*".to_owned()]);
+
+    assert!(overlay.should_route_local(ROOT_INO, "app-paste"));
+    assert!(overlay.should_route_local(ROOT_INO, "app-worker-42"));
+    assert!(!overlay.should_route_local(ROOT_INO, "app-paste-2"));
+    assert!(!overlay.should_route_local(ROOT_INO, "boxide-paste"));
+    assert!(!overlay.should_route_local(ROOT_INO, "boxide-proxy-1"));
+
+    assert_eq!(overlay.lookup(ROOT_INO, "app-paste"), Err(errno::ENOENT));
+    assert_eq!(overlay.lookup(ROOT_INO, "app-worker-42"), Err(errno::ENOENT));
+    assert_eq!(overlay.lookup(ROOT_INO, "boxide-paste"), Ok(None));
   }
 
   #[test]
