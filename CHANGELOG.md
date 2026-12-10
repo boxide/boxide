@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/boxide/boxide/compare/v0.1.6...v0.1.7) (2026-12-10)
+
+
+### Features
+
+* **fs:** add vendor-neutral MountOptions knobs and FsClient::cancel ([#29](https://github.com/boxide/boxide/issues/29)) ([4adf127](https://github.com/boxide/boxide/commit/4adf1272b818967d373cde5ecd453aa9487720c1))
+
 ## [0.1.6](https://github.com/boxide/boxide/compare/v0.1.5...v0.1.6) (2026-12-10)
 
 
