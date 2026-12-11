@@ -9,7 +9,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.4"
 authors = ["Boxide Contributors"]
 edition = "2024"
 rust-version = "1.91"
@@ -24,10 +24,10 @@ license = "Apache-2.0"
 anyhow = "1"
 async-trait = "0.1"
 backon = "1.7"
-boxide-exec = { version = "0.1.11", path = "crates/boxide-exec" }
-boxide-fs = { version = "0.1.11", path = "crates/boxide-fs" }
-boxide-proto = { version = "0.1.11", path = "crates/boxide-proto" }
-boxide-rbep = { version = "0.1.11", path = "crates/boxide-rbep" }
+boxide-exec = { version = "0.1.4", path = "crates/boxide-exec" }
+boxide-fs = { version = "0.1.4", path = "crates/boxide-fs" }
+boxide-proto = { version = "0.1.4", path = "crates/boxide-proto" }
+boxide-rbep = { version = "0.1.4", path = "crates/boxide-rbep" }
 bytes = "1"
 dunce = "1"
 futures-util = "0.3"
