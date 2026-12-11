@@ -1,4 +1,17 @@
-export { Errno, errnoOf, FsFailure } from './errno';
+export {
+  type MkdirOptions,
+  openRemoteFs,
+  type OpenRemoteFsOptions,
+  type ReaddirOptions,
+  type ReadFileOptions,
+  RemoteDirent,
+  RemoteFs,
+  RemoteFsError,
+  RemoteStats,
+  type RmOptions,
+  type WriteFileOptions,
+} from './client';
+export { Errno, errnoCode, errnoOf, FsFailure } from './errno';
 export {
   createRootResolver,
   fsCapabilities,
