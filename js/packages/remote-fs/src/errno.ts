@@ -40,6 +40,13 @@ export class FsFailure extends Error {
   }
 }
 
+const ERRNO_TO_CODE = new Map<number, string>(
+  Object.entries(Errno).map(([code, num]) => [num, code]),
+);
+
+/** Translates a Linux errno number (RBEP spec §6.2) to its POSIX code string. */
+export const errnoCode = (errno: number): string => ERRNO_TO_CODE.get(errno) ?? 'EIO';
+
 /** Translates a Node `fs` error, whose `code` names the host's errno, to Linux's number. */
 export const errnoOf = (error: unknown): number => {
   if (error instanceof FsFailure) return error.errno;
