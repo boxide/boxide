@@ -14,7 +14,7 @@ import {
   openRemoteFs,
   type RemoteFs,
   StatusCode,
-} from '../index';
+} from '../src/index';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
