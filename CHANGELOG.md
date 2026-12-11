@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.10](https://github.com/boxide/boxide/compare/v0.1.9...v0.1.10) (2026-12-11)
+
+
+### Features
+
+* **js:** expose RBEP extensions negotiation, exec onStart hook, and proc.extensions ([#35](https://github.com/boxide/boxide/issues/35)) ([3a04f89](https://github.com/boxide/boxide/commit/3a04f89777942e5d70b722f21b27df2cadb5e02e))
+
 ## [0.1.9](https://github.com/boxide/boxide/compare/v0.1.8...v0.1.9) (2026-12-10)
 
 

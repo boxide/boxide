@@ -1,6 +1,6 @@
 {
   "name": "boxide",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "RBEP v1 TypeScript SDK combining protocol, remote exec, and remote fs packages",
   "type": "module",
   "license": "Apache-2.0",
