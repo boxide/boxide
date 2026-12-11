@@ -44,6 +44,8 @@ export type {
 export interface ClientSessionOptions extends SessionCoreOptions {
   /** Capabilities to request in `Hello`. */
   capabilities: string[];
+  /** Extension keys the client understands, sent in `Hello.extensions`. */
+  extensions?: string[];
   implementation: { name: string; version: string };
   /**
    * Optional handler for reverse streams opened by the server (even stream IDs,
@@ -63,6 +65,7 @@ export interface ClientSessionOptions extends SessionCoreOptions {
  */
 export class ClientSession extends SessionCore<BaseStream> {
   private granted = new Set<string>();
+  private grantedExtensions = new Set<string>();
   private nextStreamId = 1;
   private welcomeValue?: Welcome;
   private welcomePromise?: Promise<Welcome>;
@@ -71,6 +74,11 @@ export class ClientSession extends SessionCore<BaseStream> {
 
   constructor(private readonly options: ClientSessionOptions) {
     super(options);
+  }
+
+  /** Extensions negotiated during `Hello` / `Welcome`. */
+  get extensions(): ReadonlySet<string> {
+    return this.grantedExtensions;
   }
 
   get welcome(): Welcome | undefined {
@@ -92,7 +100,7 @@ export class ClientSession extends SessionCore<BaseStream> {
           case: 'hello',
           value: {
             capabilities: this.options.capabilities,
-            extensions: [],
+            extensions: this.options.extensions ?? [],
             implementation: this.options.implementation,
             maxFrameBytes: this.ownFrameLimit,
             token: this.options.token,
@@ -154,6 +162,7 @@ export class ClientSession extends SessionCore<BaseStream> {
       if (frame.stream === 0 && frame.body.case === 'welcome') {
         this.welcomeValue = frame.body.value;
         this.granted = new Set(this.welcomeValue.capabilities);
+        this.grantedExtensions = new Set(this.welcomeValue.extensions);
         this.peerFrameLimit = frameLimit(this.welcomeValue.maxFrameBytes);
         this.sessionSendAvailable = initialSessionCredit(this.peerFrameLimit);
         this.startPinger();
@@ -177,7 +186,15 @@ export class ClientSession extends SessionCore<BaseStream> {
     }
 
     this.dispatchStreamFrame(frame, (id, open) => {
-      this.handleIncomingOpen(id, open, 0, 'server', this.granted, this.options.onStreamOpen);
+      this.handleIncomingOpen(
+        id,
+        open,
+        0,
+        'server',
+        this.granted,
+        this.grantedExtensions,
+        this.options.onStreamOpen,
+      );
     });
   }
 

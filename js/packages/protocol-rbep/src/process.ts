@@ -53,6 +53,8 @@ export interface ExecProcess {
   close: (code?: StatusCode, message?: string) => void;
   eof: () => Promise<void>;
   readonly exited: Promise<ExecExitStatus>;
+  /** Resolves with `Frame.extensions` sent on this stream before `exited` (or `{}` if none). */
+  readonly extensions: Promise<Record<string, Uint8Array>>;
   readonly id: number;
   kill: () => Promise<void>;
   signal: (name: string) => Promise<void>;
@@ -70,6 +72,8 @@ export interface ExecProcess {
 export interface PtySession {
   close: (code?: StatusCode, message?: string) => void;
   readonly exited: Promise<ExecExitStatus>;
+  /** Resolves with `Frame.extensions` sent on this stream before `exited` (or `{}` if none). */
+  readonly extensions: Promise<Record<string, Uint8Array>>;
   readonly id: number;
   readonly input: WritableStream<Uint8Array>;
   kill: () => Promise<void>;
@@ -279,6 +283,7 @@ export function createExecProcess(
     close: (code, message) => handle.close(code, message),
     eof: () => handle.sendStdinEof(),
     exited,
+    extensions: handle.extensions,
     id: handle.id,
     kill: () => handle.signal('KILL'),
     signal: (name) => handle.signal(name),
@@ -392,6 +397,7 @@ export function createPtySession(
   return {
     close: (code, message) => handle.close(code, message),
     exited,
+    extensions: handle.extensions,
     id: handle.id,
     input: createWritableStdin(handle),
     kill: () => handle.signal('KILL'),
