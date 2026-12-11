@@ -5,6 +5,8 @@ import { FsHost, type FsHostOptions } from '@boxide/remote-fs';
 export interface ExecutorServerOptions {
   checkToken: (token: Uint8Array) => boolean;
   exec: ExecHostOptions;
+  /** Extension keys this server understands; intersected with `Hello.extensions` into `Welcome.extensions`. */
+  extensions?: string[];
   fs: FsHostOptions;
   implementation: { name: string; version: string };
   maxFrameBytes?: number;
@@ -18,11 +20,13 @@ export class ExecutorServer {
   private readonly execHost: ExecHost;
   private readonly fsHost: FsHost;
   readonly capabilities: string[];
+  readonly extensions: string[];
 
   constructor(private readonly options: ExecutorServerOptions) {
     this.execHost = new ExecHost(options.exec);
     this.fsHost = new FsHost(options.fs);
     this.capabilities = [...execCapabilities(Boolean(options.exec.loadPty)), ...this.fsHost.capabilities];
+    this.extensions = [...(options.extensions ?? [])];
   }
 
   /** Starts a session over a transport; feed it with `data` (stdio) or `message` (WebSocket). */
@@ -31,6 +35,7 @@ export class ExecutorServer {
       capabilities: this.capabilities,
       checkToken: this.options.checkToken,
       end: transport.end,
+      extensions: this.extensions,
       implementation: this.options.implementation,
       maxFrameBytes: this.options.maxFrameBytes,
       open: (open, context) => {

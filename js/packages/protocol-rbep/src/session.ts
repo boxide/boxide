@@ -55,6 +55,8 @@ export interface ServerOptions extends SessionCoreOptions {
   capabilities: string[];
   /** Checks `Hello.token` (spec §3.1); the session is refused when it fails. */
   checkToken: (token: Uint8Array) => boolean;
+  /** Extension keys this server understands; it grants the intersection with `Hello.extensions`. */
+  extensions?: string[];
   implementation: { name: string; version: string };
   /** Opens a handler for a stream the client opened. Throwing refuses it. */
   open: (open: StreamOpen, context: StreamContext) => StreamHandler;
@@ -71,6 +73,7 @@ export interface ServerOptions extends SessionCoreOptions {
  */
 export class ServerSession extends SessionCore<BaseStream> {
   private granted = new Set<string>();
+  private grantedExtensions = new Set<string>();
   private nextStreamId = 2;
   private welcomed = false;
 
@@ -81,6 +84,11 @@ export class ServerSession extends SessionCore<BaseStream> {
   /** Capabilities negotiated during `Hello` / `Welcome`. */
   get capabilities(): ReadonlySet<string> {
     return this.granted;
+  }
+
+  /** Extensions negotiated during `Hello` / `Welcome`. */
+  get extensions(): ReadonlySet<string> {
+    return this.grantedExtensions;
   }
 
   /** Whether `Hello` has been accepted and `Welcome` sent. */
@@ -136,7 +144,15 @@ export class ServerSession extends SessionCore<BaseStream> {
       return;
     }
     this.dispatchStreamFrame(frame, (id, open) => {
-      this.handleIncomingOpen(id, open, 1, 'client', this.granted, this.options.open);
+      this.handleIncomingOpen(
+        id,
+        open,
+        1,
+        'client',
+        this.granted,
+        this.grantedExtensions,
+        this.options.open,
+      );
     });
   }
 
@@ -154,6 +170,7 @@ export class ServerSession extends SessionCore<BaseStream> {
       return;
     }
     this.granted = new Set(intersection(hello.capabilities, this.options.capabilities));
+    this.grantedExtensions = new Set(intersection(hello.extensions, this.options.extensions ?? []));
     this.peerFrameLimit = frameLimit(hello.maxFrameBytes);
     this.sessionSendAvailable = initialSessionCredit(this.peerFrameLimit);
     this.welcomed = true;
@@ -163,7 +180,7 @@ export class ServerSession extends SessionCore<BaseStream> {
           case: 'welcome',
           value: {
             capabilities: [...this.granted],
-            extensions: [],
+            extensions: [...this.grantedExtensions],
             holdBufferBytes: 0n,
             holdMs: 0,
             implementation: this.options.implementation,

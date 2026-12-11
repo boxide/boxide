@@ -46,9 +46,26 @@ export interface PtyModule {
   ) => Pty;
 }
 
+const DEFAULT_EXTENSION_DEADLINE_MS = 1000;
+
 export interface ExecHostOptions {
+  /**
+   * Maximum time in milliseconds to wait for `onStart` to finish after the
+   * command exits before sending `ExecExited` without extensions. Defaults to 1000ms.
+   */
+  extensionDeadlineMs?: number;
   /** Loads `node-pty` lazily; a host without it does not grant `exec.pty`. */
   loadPty?: () => Promise<PtyModule>;
+  /**
+   * Optional hook invoked when an `ExecStart` arrives on a session with
+   * negotiated extensions. Runs concurrently with command execution; negotiated
+   * keys returned are sent in a `Frame` carrying `extensions` before `ExecExited`.
+   * Errors and timeouts are swallowed so command exit status is unaffected.
+   */
+  onStart?: (
+    start: ExecStart,
+    context: StreamContext,
+  ) => Promise<Record<string, Uint8Array> | void> | Record<string, Uint8Array> | void;
   /** Spec §5: how long `TERM` waits before the tree is ended, without `exec.signals.posix`. */
   termGraceMs: number;
 }
@@ -86,6 +103,9 @@ class ExecStream implements StreamHandler {
   private running?: Running;
   private ended = false;
   private exited = false;
+  private exitFrameQueued = false;
+  private extensionsSent = false;
+  private extensionsPromise?: Promise<Record<string, Uint8Array> | undefined>;
   private readonly pending: ExecInput[] = [];
   /** Output sends in order, so `exited` never overtakes the last bytes. */
   private chain: Promise<void> = Promise.resolve();
@@ -96,6 +116,9 @@ class ExecStream implements StreamHandler {
   ) {}
 
   async start(start: ExecStart) {
+    if (this.options.onStart && this.context.extensions.size > 0) {
+      this.extensionsPromise = this.runOnStart(start);
+    }
     const cwd = start.cwd || process.cwd();
     try {
       const stat = await fsp.stat(cwd);
@@ -268,6 +291,38 @@ class ExecStream implements StreamHandler {
     return next;
   }
 
+  private async runOnStart(start: ExecStart): Promise<Record<string, Uint8Array> | undefined> {
+    try {
+      const raw = await this.options.onStart?.(start, this.context);
+      if (!raw) return undefined;
+      const filtered: Record<string, Uint8Array> = {};
+      let count = 0;
+      for (const [key, value] of Object.entries(raw)) {
+        if (this.context.extensions.has(key)) {
+          filtered[key] = value;
+          count += 1;
+        }
+      }
+      if (count === 0) return undefined;
+      this.sendExtensions(filtered);
+      return filtered;
+    } catch {
+      // Swallow hook errors so command exit code is completely unaffected.
+      return undefined;
+    }
+  }
+
+  private sendExtensions(extensions: Record<string, Uint8Array>) {
+    if (this.extensionsSent || this.exitFrameQueued || this.ended) return;
+    this.extensionsSent = true;
+    const next = this.chain.then(() =>
+      this.context.send({ case: undefined, value: undefined }, extensions).catch(() => {
+        // The stream or the session ended.
+      }),
+    );
+    this.chain = next;
+  }
+
   private exit(code: number | null, signal: string | undefined) {
     if (this.exited) return;
     this.exited = true;
@@ -275,9 +330,33 @@ class ExecStream implements StreamHandler {
       signal === undefined
         ? { case: 'code' as const, value: code ?? 0 }
         : { case: 'signal' as const, value: signal };
-    void this.output({ case: 'exited', value: { status } }).then(() =>
-      this.context.close(StatusCode.OK),
-    );
+    void this.finishExit(status);
+  }
+
+  private async finishExit(
+    status: { case: 'code'; value: number } | { case: 'signal'; value: string },
+  ) {
+    if (this.extensionsPromise && !this.extensionsSent && !this.ended) {
+      const deadlineMs = this.options.extensionDeadlineMs ?? DEFAULT_EXTENSION_DEADLINE_MS;
+      if (deadlineMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.extensionsPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, deadlineMs);
+              (timer as { unref?: () => void }).unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+    }
+    if (this.ended) return;
+    this.exitFrameQueued = true;
+    await this.output({ case: 'exited', value: { status } });
+    this.context.close(StatusCode.OK);
   }
 
   frame(frame: Frame) {

@@ -76,6 +76,8 @@ export class Refusal extends Error {
 export interface StreamContext {
   /** Ends the stream with a status; later sends are dropped. */
   close: (code: StatusCode, message?: string) => void;
+  /** The extension keys negotiated during `Hello` / `Welcome`. */
+  readonly extensions: ReadonlySet<string>;
   /** The capabilities granted for the session. */
   readonly granted: ReadonlySet<string>;
   readonly id: number;
@@ -83,8 +85,8 @@ export interface StreamContext {
   readonly ownFrameLimit: number;
   /** The remote peer's frame limit: no frame this peer sends may exceed it. */
   readonly peerFrameLimit: number;
-  /** Sends a frame body on this stream, waiting for credit when it carries data. */
-  send: (body: FrameBody) => Promise<void>;
+  /** Sends a frame body (and optional `Frame.extensions`) on this stream, waiting for credit when it carries data. */
+  send: (body: FrameBody, extensions?: Record<string, Uint8Array>) => Promise<void>;
 }
 
 export interface StreamHandler {
@@ -101,6 +103,8 @@ export interface ExecStreamHandlers {
 
 export interface ExecStreamHandle {
   close: (code?: StatusCode, message?: string) => void;
+  /** Resolves with `Frame.extensions` sent on this stream before `ExecExited` (or `{}` if none). */
+  readonly extensions: Promise<Record<string, Uint8Array>>;
   readonly id: number;
   resize: (rows: number, cols: number) => Promise<void>;
   sendStdin: (data: Uint8Array) => Promise<void>;
@@ -258,9 +262,18 @@ export abstract class SessionCore<TStream extends BaseStream> {
     }
   }
 
-  protected async sendOnStream(id: number, stream: TStream, body: FrameBody) {
+  protected async sendOnStream(
+    id: number,
+    stream: TStream,
+    body: FrameBody,
+    extensions?: Record<string, Uint8Array>,
+  ) {
     if (this.ended || stream.closedBySelf || !this.streams.has(id)) return;
-    const frame = create(FrameSchema, { body, stream: id });
+    const frame = create(FrameSchema, {
+      body,
+      ...(extensions ? { extensions } : {}),
+      stream: id,
+    });
     const bytes = creditedBytes(frame);
     if (bytes > 0) {
       await this.acquireCredit(stream, bytes);
@@ -475,6 +488,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
     expectedParity: 0 | 1,
     peerRole: 'client' | 'server',
     granted: ReadonlySet<string>,
+    grantedExtensions: ReadonlySet<string>,
     openHandler?: (open: StreamOpen, context: StreamContext) => StreamHandler,
   ) {
     if (id === 0 || id % 2 !== expectedParity || this.streams.has(id)) {
@@ -497,11 +511,12 @@ export abstract class SessionCore<TStream extends BaseStream> {
           create(FrameSchema, { body: { case: 'close', value: { code, message } }, stream: id }),
         );
       },
+      extensions: grantedExtensions,
       granted,
       id,
       ownFrameLimit: this.ownFrameLimit,
       peerFrameLimit: this.peerFrameLimit,
-      send: (body) => this.sendOnStream(id, stream, body),
+      send: (body, extensions) => this.sendOnStream(id, stream, body, extensions),
     };
     if (!openHandler) {
       context.close(StatusCode.UNSUPPORTED, 'reverse streams are not supported');
@@ -521,22 +536,42 @@ export abstract class SessionCore<TStream extends BaseStream> {
     start: MessageInitShape<typeof ExecStartSchema>,
     handlers: ExecStreamHandlers,
   ): ExecStreamHandle {
+    const collectedExtensions: Record<string, Uint8Array> = {};
+    let extensionsSettled = false;
+    let resolveExtensions!: (value: Record<string, Uint8Array>) => void;
+    const extensions = new Promise<Record<string, Uint8Array>>((resolve) => {
+      resolveExtensions = resolve;
+    });
+    const settleExtensions = () => {
+      if (extensionsSettled) return;
+      extensionsSettled = true;
+      resolveExtensions({ ...collectedExtensions });
+    };
+
     let closeNotified = false;
     const notifyClose = (reason: { code: StatusCode; message: string }) => {
       if (closeNotified) return;
       closeNotified = true;
+      settleExtensions();
       handlers.onClose?.(reason);
     };
     const stream = {
       closedBySelf: false,
       onClose: notifyClose,
       onFrame: (frame: Frame, bytes: number) => {
+        if (frame.extensions && Object.keys(frame.extensions).length > 0) {
+          Object.assign(collectedExtensions, frame.extensions);
+          settleExtensions();
+        }
         if (frame.body.case !== 'execOutput') {
           if (bytes > 0) this.releaseCredit(id, bytes);
           return;
         }
         const output = frame.body.value;
         const invoke = (): void | Promise<void> => {
+          if (output.body.case === 'exited') {
+            settleExtensions();
+          }
           let result: void | Promise<void>;
           try {
             result = handlers.onOutput(output);
@@ -612,6 +647,7 @@ export abstract class SessionCore<TStream extends BaseStream> {
         );
         notifyClose({ code, message });
       },
+      extensions,
       id,
       resize: (rows, cols) => sendExec({ case: 'resize', value: { cols, rows } }),
       sendStdin: (data) =>
