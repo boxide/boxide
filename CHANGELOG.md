@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.11](https://github.com/boxide/boxide/compare/v0.1.10...v0.1.11) (2026-12-11)
+
+
+### Features
+
+* **remote-fs:** add node:fs/promises-style RemoteFs client API ([#37](https://github.com/boxide/boxide/issues/37)) ([040851d](https://github.com/boxide/boxide/commit/040851d68a4a494cdf4b03a14790b8e24839b3a8))
+
 ## [0.1.10](https://github.com/boxide/boxide/compare/v0.1.9...v0.1.10) (2026-12-11)
 
 

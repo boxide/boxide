@@ -1,6 +1,6 @@
 {
   "name": "@boxide/protocol-rbep",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Runtime-agnostic RBEP v1 wire framing, session state machines, and Protobuf types",
   "type": "module",
   "license": "Apache-2.0",
