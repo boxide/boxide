@@ -1,0 +1,8 @@
+{
+  "name": "@boxide/examples",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "boxide": "workspace:*"
+  }
+}

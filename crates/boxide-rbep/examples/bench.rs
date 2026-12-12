@@ -1,5 +1,5 @@
 //! Self-contained performance benchmark for `boxide-rbep`, `boxide-exec`, and `boxide-fs`
-//! (including real Linux FUSE3 mounts via `HostFs::serve_stream` when `/dev/fuse` is available).
+//! (including real Linux FUSE3 mounts via `HostFs::serve` when `/dev/fuse` is available).
 //!
 //! Usage:
 //!   cargo run --release -p boxide-rbep --example bench

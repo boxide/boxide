@@ -12,11 +12,12 @@
 ## Table of Contents
 
 - [How it works](#how-it-works)
+- [Documentation & API Reference](#documentation--api-reference)
 - [Filesystem optimizations](#filesystem-optimizations)
 - [Benchmarks](#benchmarks)
 - [Platform support](#platform-support)
 - [Crates and packages](#crates-and-packages)
-- [Quickstart](#quickstart)
+- [Quickstart & Working Examples](#quickstart--working-examples)
 - [Development](#development)
 - [License](#license)
 
@@ -30,6 +31,15 @@ flowchart LR
   Host --> Exec["PTY & Pipe Host (boxide-exec / @boxide/remote-exec)"]
   Host --> Fs["HostFs + Watcher (boxide-fs::server / @boxide/remote-fs + boxide-napi)"]
 ```
+
+## Documentation & API Reference
+
+- **[Documentation Hub](docs/README.md)** — Index of guides, protocol docs, and runnable examples.
+- **[Getting Started](docs/getting-started.md)** — TypeScript and Rust client/server walkthroughs + cross-language interop.
+- **[TypeScript API Reference](docs/api/typescript.md)** — `ClientSession`, `exec`/`pty`, `openRemoteFs`/`RemoteFs`, `ExecutorServer`, `MirrorHost`, and `extensions`.
+- **[Rust API Reference](docs/api/rust.md)** — `boxide-rbep`, `boxide-exec`, `boxide-fs` (`HostFs::serve`, `FsClient`, `MountOptions`, Linux FUSE3), `boxide-proto`, and `boxide-napi`.
+- **[RBEP v1 Protocol Reference](docs/protocol-rbep.md)** — Wire framing, handshake, capabilities (§7), extensions, and credit flow control.
+- **[`boxide-fs` Architecture](docs/fs-architecture.md)** — Module layout, OS backends, cache stack, and `fs.watch` invalidation.
 
 ## Filesystem optimizations
 
@@ -87,25 +97,39 @@ Measured on GitHub Actions `ubuntu-latest` with live `/dev/fuse` via `cargo run 
 | Package | Path | Role |
 | :--- | :--- | :--- |
 | `boxide` | [`js/packages/boxide/`](js/packages/boxide/) | Umbrella SDK (`@boxide/*` + `ExecutorServer` + `MirrorHost`) |
-| `@boxide/remote-fs` | [`js/packages/remote-fs/`](js/packages/remote-fs/) | Host filesystem server (`FsHost`) and optional `boxide-napi` native loader |
+| `@boxide/remote-fs` | [`js/packages/remote-fs/`](js/packages/remote-fs/) | Host filesystem server (`FsHost`), `node:fs/promises`-style client (`openRemoteFs` / `RemoteFs`), and optional `boxide-napi` loader |
 | `@boxide/remote-exec` | [`js/packages/remote-exec/`](js/packages/remote-exec/) | Host process & PTY execution runtime (`ExecHost`) |
-| `@boxide/protocol-rbep` | [`js/packages/protocol-rbep/`](js/packages/protocol-rbep/) | Runtime-agnostic RBEP v1 framing, sessions, and Protobuf types |
+| `@boxide/protocol-rbep` | [`js/packages/protocol-rbep/`](js/packages/protocol-rbep/) | Runtime-agnostic RBEP v1 framing, sessions (`ClientSession`, `ServerSession`), and Protobuf types |
 
-## Quickstart
+## Quickstart & Working Examples
 
-### Rust executor server
-
-```sh
-cargo run -p boxide-rbep --example executor-server -- \
-  --root /tmp/boxide-dir \
-  --listen 127.0.0.1:17788
-```
-
-### Node.js executor server
+### TypeScript / Node.js examples (`js/examples/`)
 
 ```sh
 pnpm install && pnpm build
+
+# Self-contained end-to-end examples:
+node js/examples/client-exec-pty.mjs      # ClientSession.exec() & pty()
+node js/examples/client-remote-fs.mjs     # openRemoteFs() / RemoteFs CRUD
+node js/examples/mirror-host.mjs          # Bidirectional MirrorHost reverse streams
+node js/examples/extensions-hook.mjs      # extensions negotiation & ExecHost onStart
+
+# Standalone TCP / Unix socket server:
 node js/examples/executor-server.mjs --root /tmp/boxide-dir --port 17788
+```
+
+### Rust server & client examples (`crates/boxide-rbep/examples/`)
+
+```sh
+# Terminal 1: Rust executor server (HostFs::serve + fs.watch + boxide-exec)
+cargo run -p boxide-rbep --example executor-server -- \
+  --root /tmp/boxide-dir \
+  --listen 127.0.0.1:17788
+
+# Terminal 2: Rust client running remote exec + FsClient operations
+cargo run -p boxide-rbep --example client-exec-fs -- \
+  --connect 127.0.0.1:17788 \
+  --root /tmp/boxide-dir
 ```
 
 ### Benchmark (including Linux FUSE3 when `/dev/fuse` is available)

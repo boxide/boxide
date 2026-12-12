@@ -2,11 +2,17 @@
 default:
     @just --list
 
-# Check Rust workspace (fmt, clippy, tests).
+# Check Rust workspace (fmt, clippy, doc, tests).
 rust-check:
     cargo fmt --all -- --check
-    cargo clippy --workspace --tests -- -D warnings
+    cargo clippy --workspace --tests --examples -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     cargo test --workspace
+
+# Check Markdown links and JS examples.
+docs-check:
+    pnpm check:docs
+    pnpm smoke:examples
 
 # Format Rust workspace.
 rust-fmt:

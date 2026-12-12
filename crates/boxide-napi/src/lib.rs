@@ -104,7 +104,7 @@ fn lock_watch(mutex: &Mutex<Option<WatchState>>) -> MutexGuard<'_, Option<WatchS
   mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// Native RBEP v1 host filesystem engine backed by [`boxide_fs::HostFs`].
+/// Native RBEP v1 host filesystem engine backed by [`boxide_fs::server::HostFs`].
 #[napi]
 pub struct NativeHostFs {
   inner: HostFs,

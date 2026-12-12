@@ -6,9 +6,11 @@
   "packageManager": "pnpm@12.28.0",
   "scripts": {
     "build": "pnpm -r --filter \"./js/packages/*\" --if-present build",
+    "check:docs": "node scripts/check-docs-links.mjs",
     "generate:proto": "cd proto && buf generate --template buf.gen.yaml",
     "lint": "oxlint .",
     "lint:fix": "oxlint --fix .",
+    "smoke:examples": "node js/examples/client-exec-pty.mjs && node js/examples/client-remote-fs.mjs && node js/examples/mirror-host.mjs && node js/examples/extensions-hook.mjs",
     "test:js": "pnpm -r --filter \"./js/packages/*\" --if-present test",
     "test:run": "pnpm -r --filter \"./js/packages/*\" --if-present test:run",
     "typecheck": "pnpm -r --filter \"./js/packages/*\" --if-present typecheck"

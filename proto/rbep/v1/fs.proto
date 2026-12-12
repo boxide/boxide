@@ -1,7 +1,7 @@
-// RBEP v1 file streams (spec §6): inode-based operations a FUSE client can
-// mount. Derived from needy's `needy.v1` FsService (#136) without its
-// needy-specific fields. Names and link targets are bytes: POSIX names need
-// not be UTF-8, and a Windows server encodes UTF-16 as WTF-8.
+// RBEP v1 file streams (docs/protocol-rbep.md §6): inode-based operations a
+// FUSE client or high-level remote FS client can consume. Names and link
+// targets are bytes: POSIX names need not be UTF-8, and a Windows server
+// encodes UTF-16 as WTF-8.
 syntax = "proto3";
 
 package rbep.v1;

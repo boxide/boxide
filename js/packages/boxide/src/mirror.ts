@@ -12,7 +12,6 @@ import {
   FsHost,
   type NativeBoxideAddon,
 } from '@boxide/remote-fs';
-import { omitBy } from 'es-toolkit';
 import { basename } from 'pathe';
 import { isWindows } from 'std-env';
 
@@ -96,8 +95,15 @@ const normalizeCommandName = (command: string): string => {
   return base.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
 };
 
-const sanitizeEnv = (env: Record<string, string>): Record<string, string> =>
-  omitBy(env, (_value, key) => BLOCKED_ENV_VARS.has(key.toUpperCase()));
+const sanitizeEnv = (env: Record<string, string>): Record<string, string> => {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!BLOCKED_ENV_VARS.has(key.toUpperCase())) {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+};
 
 /**
  * Serves reverse RBEP streams (`FsMount` and allowlisted `ExecStart`) on the

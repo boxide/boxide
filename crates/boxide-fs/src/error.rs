@@ -52,7 +52,7 @@ pub enum Error {
   Io(#[from] std::io::Error),
 }
 
-/// Backward-compatible alias for [`Error`].
+/// Backward-compatible alias for [`enum@Error`].
 pub type HostFsError = Error;
 
 impl Error {

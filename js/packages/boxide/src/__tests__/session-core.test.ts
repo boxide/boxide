@@ -30,6 +30,7 @@ describe('SessionCore flow control & lifecycle regressions', () => {
     const server = new ExecutorServer({
       checkToken: (got) => Buffer.from(got).equals(Buffer.from(token)),
       exec: { termGraceMs: 500 },
+      fs: { resolveRoot: () => '', resumeMs: 0 },
       implementation: { name: 'test-server', version: '1.0' },
       maxFrameBytes: smallLimit,
     });
@@ -107,6 +108,7 @@ describe('SessionCore flow control & lifecycle regressions', () => {
     const server = new ExecutorServer({
       checkToken: (got) => Buffer.from(got).equals(Buffer.from(token)),
       exec: { termGraceMs: 500 },
+      fs: { resolveRoot: () => '', resumeMs: 0 },
       implementation: { name: 'test-server', version: '1.0' },
     });
 
@@ -232,6 +234,7 @@ describe('SessionCore flow control & lifecycle regressions', () => {
     const server = new ExecutorServer({
       checkToken: (got) => Buffer.from(got).equals(Buffer.from(token)),
       exec: { termGraceMs: 500 },
+      fs: { resolveRoot: () => '', resumeMs: 0 },
       implementation: { name: 'test-server', version: '1.0' },
     });
 
