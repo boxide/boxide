@@ -8,6 +8,7 @@ trustPolicy: no-downgrade
 
 packages:
   - 'js/packages/*'
+  - 'js/examples'
 
 catalog:
   '@bufbuild/buf': 1.72.0

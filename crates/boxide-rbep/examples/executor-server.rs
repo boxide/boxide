@@ -1,29 +1,24 @@
-//! Native Rust RBEP v1 executor server example with full cross-platform PTY
-//! (`boxide-exec`) and host filesystem (`boxide-fs`) support.
-//!
-//! NOTE: This example intentionally uses a minimal sequential `FsRequest` loop
-//! without attaching `HostFsWatcher` (`fs.watch` is stripped from `FsMounted`).
-//! Without `fs.watch`, FUSE3 clients keep `SmallFileCache` TTL at 5s and pay
-//! remote `open`/`release` RTTs once expired. For production throughput
-//! (concurrent `FsRequest` dispatch + `HostFsWatcher` `FsEventBatch` pushing
-//! 300s TTL and zero-RTT warm small-file reads), use `HostFs::serve_stream`.
+//! Native Rust RBEP v1 executor server example combining:
+//! - `boxide-rbep` for framed, flow-controlled session multiplexing
+//! - `boxide-exec` for cross-platform PTY and pipe process hosting
+//! - `boxide-fs` (`RootPolicy` + `HostFs::serve`) for concurrent `FsRequest`
+//!   dispatch and cross-platform `HostFsWatcher` (`fs.watch`) push invalidation
 //!
 //! Usage:
-//!   cargo run -p boxide-rbep --example executor-server -- --root /tmp/boxide-dir --listen 127.0.0.1:17788
+//!   cargo run -p boxide-rbep --example executor-server -- \
+//!     --root /tmp/boxide-dir \
+//!     --listen 127.0.0.1:17788
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use boxide_exec::{Host, Input, Output, Spec, Subscriber};
-use boxide_fs::FsCapabilities;
 use boxide_fs::server::HostFs;
+use boxide_fs::{ChannelTransport, FsCapabilities, RootPolicy};
 use boxide_proto::rbep::v1::{self as rbep, frame};
 use boxide_rbep::{IncomingStream, ServerConfig, Session};
 use tokio::net::TcpListener;
-
-const ENOENT: i32 = 2;
-const EIO: i32 = 5;
+use tokio::sync::mpsc;
 
 struct Args {
   listen: String,
@@ -54,35 +49,31 @@ fn parse_args() -> Args {
     }
   }
   if roots.is_empty() {
-    roots.push(PathBuf::from("/tmp/boxide-mac-dir"));
+    roots.push(PathBuf::from("/tmp/boxide-dir"));
   }
   Args { listen, roots }
-}
-
-fn build_root_map(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
-  let mut map = HashMap::new();
-  for dir in roots {
-    std::fs::create_dir_all(dir).expect("create root directory");
-    let canonical = std::fs::canonicalize(dir).expect("canonicalize root directory");
-    map.insert(dir.to_string_lossy().into_owned(), canonical.clone());
-    map.insert(canonical.to_string_lossy().into_owned(), canonical);
-  }
-  map
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let args = parse_args();
-  let root_map = Arc::new(build_root_map(&args.roots));
+  for dir in &args.roots {
+    std::fs::create_dir_all(dir)?;
+  }
+  let root_policy = RootPolicy::new(&args.roots)?;
   let exec_host = Arc::new(Host::default());
 
   let mut capabilities = vec![
     "exec".to_string(),
     "exec.pty".to_string(),
-    "exec.signal".to_string(),
-    "exec.resize".to_string(),
     "fs".to_string(),
+    "fs.write".to_string(),
   ];
+  #[cfg(unix)]
+  {
+    capabilities.push("exec.pgroup".to_string());
+    capabilities.push("exec.signals.posix".to_string());
+  }
   capabilities.extend(FsCapabilities::probe(args.roots.first().map(PathBuf::as_path))?.to_rbep_strings());
 
   let listener = TcpListener::bind(&args.listen).await?;
@@ -93,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   loop {
     let (stream, peer) = listener.accept().await?;
     eprintln!("[boxide-rust] accepted connection from {peer}");
-    let root_map = Arc::clone(&root_map);
+    let root_policy = root_policy.clone();
     let exec_host = Arc::clone(&exec_host);
     let capabilities = capabilities.clone();
 
@@ -116,10 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       eprintln!("[boxide-rust] session ready ({peer}), exec.pty={}", session.granted("exec.pty"));
 
       while let Ok(inc) = session.accept_stream().await {
-        let root_map = Arc::clone(&root_map);
+        let root_policy = root_policy.clone();
         let exec_host = Arc::clone(&exec_host);
         tokio::spawn(async move {
-          handle_stream(inc, root_map, exec_host).await;
+          handle_stream(inc, root_policy, exec_host).await;
         });
       }
       eprintln!("[boxide-rust] session ended ({peer})");
@@ -127,10 +118,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   }
 }
 
-async fn handle_stream(inc: IncomingStream, root_map: Arc<HashMap<String, PathBuf>>, exec_host: Arc<Host>) {
+async fn handle_stream(inc: IncomingStream, root_policy: RootPolicy, exec_host: Arc<Host>) {
   match inc.open {
     rbep::stream_open::Kind::Exec(start) => handle_exec(inc.stream, start, exec_host).await,
-    rbep::stream_open::Kind::Fs(mount) => handle_fs(inc.stream, mount, root_map).await,
+    rbep::stream_open::Kind::Fs(mount) => handle_fs(inc.stream, mount, root_policy).await,
     _ => {
       inc.stream.sender.close(rbep::StatusCode::Unsupported, "unsupported stream kind");
     }
@@ -138,8 +129,7 @@ async fn handle_stream(inc: IncomingStream, root_map: Arc<HashMap<String, PathBu
 }
 
 async fn handle_exec(stream: boxide_rbep::Stream, start: rbep::ExecStart, exec_host: Arc<Host>) {
-  let sender = stream.sender;
-  let mut receiver = stream.receiver;
+  let (sender, mut receiver) = stream.into_split();
 
   let tty = start.tty.map(|w| {
     let rows = u16::try_from(w.rows).unwrap_or(24).max(1);
@@ -147,15 +137,13 @@ async fn handle_exec(stream: boxide_rbep::Stream, start: rbep::ExecStart, exec_h
     (rows, cols)
   });
 
-  let env = start.env.into_iter().collect();
-
   let spec = Spec {
     argv: start.argv,
     cwd: start.cwd,
-    env,
+    env: start.env.into_iter().collect(),
     clear_env: start.clear_env,
     tty,
-    no_stdin: false,
+    no_stdin: start.no_stdin,
     run_id: String::new(),
     search_path_if_missing: true,
   };
@@ -242,74 +230,52 @@ async fn send_output(sender: &boxide_rbep::StreamSender, out: Output) -> bool {
   }
 }
 
-async fn handle_fs(stream: boxide_rbep::Stream, mount: rbep::FsMount, root_map: Arc<HashMap<String, PathBuf>>) {
-  let sender = stream.sender;
-  let mut receiver = stream.receiver;
+async fn handle_fs(stream: boxide_rbep::Stream, mount: rbep::FsMount, root_policy: RootPolicy) {
+  let (sender, mut receiver) = stream.into_split();
+  let (req_tx, req_rx) = mpsc::channel::<rbep::FsRequest>(64);
+  let (resp_tx, mut resp_rx) = mpsc::channel::<rbep::FsResponse>(64);
 
-  let req_root = String::from_utf8_lossy(&mount.root).into_owned();
-  let Some(host_root) = root_map.get(&req_root).cloned() else {
-    eprintln!("[boxide-rust] FsMount not exposed: {req_root}");
-    let err = frame::Body::FsResponse(rbep::FsResponse {
-      id: 0,
-      body: Some(rbep::fs_response::Body::Error(rbep::FsError {
-        errno: ENOENT,
-        message: format!("mount root not exposed: {req_root}"),
-      })),
-    });
-    let _ = sender.send(err).await;
-    sender.close(rbep::StatusCode::NotFound, "mount root not exposed");
-    return;
-  };
-
-  let lock_mode = rbep::FsLockMode::try_from(mount.lock_mode).unwrap_or(rbep::FsLockMode::Local);
-  let fs = match HostFs::builder(&host_root).writable(!mount.read_only).lock_mode(lock_mode).build() {
-    Ok(fs) => Arc::new(fs),
-    Err(err) => {
-      let msg = err.to_string();
-      let resp = frame::Body::FsResponse(rbep::FsResponse {
-        id: 0,
-        body: Some(rbep::fs_response::Body::Error(rbep::FsError {
-          errno: EIO,
-          message: msg.clone(),
-        })),
-      });
-      let _ = sender.send(resp).await;
-      sender.close(rbep::StatusCode::Internal, &msg);
-      return;
-    }
-  };
-
-  eprintln!("[boxide-rust] FsMount OK: {req_root} -> {}", host_root.display());
-
-  let mut mounted_reply = fs.mounted_reply(lock_mode);
-  // This minimal example does not run `HostFsWatcher` (`HostFs::serve_stream`),
-  // so do not advertise `fs.watch` to FUSE clients.
-  mounted_reply.capabilities.retain(|c| c != boxide_fs::rbep_cap::WATCH);
-  let mounted = frame::Body::FsResponse(rbep::FsResponse {
-    id: 0,
-    body: Some(rbep::fs_response::Body::Mounted(mounted_reply)),
-  });
-  if sender.send(mounted).await.is_err() {
-    return;
-  }
-
-  while let Ok(Some(frame)) = receiver.recv().await {
-    match frame.body {
-      Some(frame::Body::FsRequest(req)) => {
-        let fs = Arc::clone(&fs);
-        let resp = tokio::task::spawn_blocking(move || fs.handle_request(&req)).await.unwrap_or_else(|e| rbep::FsResponse {
-          id: 0,
-          body: Some(rbep::fs_response::Body::Error(rbep::FsError {
-            errno: EIO,
-            message: e.to_string(),
-          })),
-        });
-        if sender.send(frame::Body::FsResponse(resp)).await.is_err() {
-          break;
+  // Bridge RBEP frames into a bounded `ChannelTransport` for `HostFs::serve`.
+  let read_pump = tokio::spawn(async move {
+    while let Ok(Some(frame)) = receiver.recv().await {
+      match frame.body {
+        Some(frame::Body::FsRequest(req)) => {
+          if req_tx.send(req).await.is_err() {
+            break;
+          }
         }
+        Some(frame::Body::Close(_)) => break,
+        _ => {}
       }
-      Some(frame::Body::Close(_)) => break,
-      _ => {}
     }
+  });
+
+  let write_sender = sender.clone();
+  let write_pump = tokio::spawn(async move {
+    while let Some(resp) = resp_rx.recv().await {
+      if write_sender.send(frame::Body::FsResponse(resp)).await.is_err() {
+        break;
+      }
+    }
+  });
+
+  let transport = ChannelTransport::new(resp_tx, req_rx);
+  let serve_res = HostFs::serve(mount, transport, move |req| {
+    let requested = PathBuf::from(String::from_utf8_lossy(&req.root).into_owned());
+    let lock_mode = rbep::FsLockMode::try_from(req.lock_mode).unwrap_or(rbep::FsLockMode::Local);
+    let host_fs = HostFs::builder(&requested).root_policy(root_policy).writable(!req.read_only).lock_mode(lock_mode).build()?;
+    eprintln!("[boxide-rust] FsMount OK: {} -> {}", requested.display(), host_fs.root().display());
+    Ok(host_fs)
+  })
+  .await;
+
+  read_pump.abort();
+  let _ = write_pump.await;
+
+  if let Err(err) = serve_res {
+    eprintln!("[boxide-rust] FsMount ended with error: {err}");
+    sender.close(rbep::StatusCode::NotFound, &err.to_string());
+  } else {
+    sender.close(rbep::StatusCode::Ok, "");
   }
 }

@@ -52,7 +52,15 @@ jobs:
 
       - run: cargo clippy --workspace --tests --examples -- -D warnings
 
+      - if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
       - run: cargo test --workspace --no-fail-fast
+
+      - if: runner.os == 'Linux'
+        run: cargo run -p boxide-rbep --example client-exec-fs
 
       - run: git diff --check
 
@@ -73,9 +81,15 @@ jobs:
 
       - run: pnpm build
 
+      - run: pnpm typecheck
+
       - run: pnpm test:js
 
+      - run: pnpm smoke:examples
+
       - run: pnpm lint
+
+      - run: pnpm check:docs
 
       - name: Check Cargo/JS version lockstep
         run: node scripts/check-version-lockstep.mjs

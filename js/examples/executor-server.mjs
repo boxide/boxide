@@ -1,28 +1,32 @@
 #!/usr/bin/env node
 /**
- * Minimal RBEP v1 ExecutorServer example exposing one or more local directories
- * and local command execution over TCP or a Unix domain socket.
+ * RBEP v1 ExecutorServer exposing one or more local directories and local
+ * command execution over TCP or a Unix domain socket.
+ *
+ * Uses `createRootResolver` for canonical symlink-safe root confinement and
+ * optional `exclude` / `readOnlyPaths` path policies (enforced when the
+ * `boxide-napi` native addon is available).
  *
  * Usage:
- *   node js/examples/executor-server.mjs --root /tmp/boxide-mac-dir --port 17788
- *   node js/examples/executor-server.mjs --root ~/my-repo --unix /tmp/boxide.sock
+ *   node js/examples/executor-server.mjs --root /tmp/boxide-dir --port 17788
+ *   node js/examples/executor-server.mjs --root /tmp/boxide-dir --unix /tmp/boxide.sock
+ *   node js/examples/executor-server.mjs --root /tmp/boxide-dir --exclude .ssh --read-only-path readonly
  */
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-import {
-  ExecutorServer,
-  Refusal,
-  StatusCode,
-} from '../packages/boxide/dist/index.mjs';
+import { createRootResolver, ExecutorServer } from 'boxide';
 
 const { values } = parseArgs({
   options: {
+    exclude: { default: [], multiple: true, type: 'string' },
     host: { default: '127.0.0.1', type: 'string' },
     port: { default: '17788', type: 'string' },
-    root: { default: ['/tmp/boxide-mac-dir'], multiple: true, type: 'string' },
+    'read-only-path': { default: [], multiple: true, type: 'string' },
+    root: { default: ['/tmp/boxide-dir'], multiple: true, type: 'string' },
+    token: { default: '', type: 'string' },
     unix: { type: 'string' },
   },
 });
@@ -33,31 +37,24 @@ const allowedRoots = values.root.map((dir) => {
   return fs.realpathSync(abs);
 });
 
-const allowedLookup = new Map();
-for (const dir of values.root) {
-  const abs = path.resolve(dir);
-  const real = fs.realpathSync(abs);
-  allowedLookup.set(abs, real);
-  allowedLookup.set(real, real);
-}
+const expectedToken = values.token ? Buffer.from(values.token, 'utf8') : undefined;
+const resolveRoot = createRootResolver(allowedRoots);
 
 const executorServer = new ExecutorServer({
-  checkToken: () => true,
+  checkToken: (got) =>
+    expectedToken ? Buffer.from(got).equals(expectedToken) : true,
   exec: { termGraceMs: 3000 },
   fs: {
-    resolveRoot: (requested) => {
-      const reqPath = Buffer.from(requested).toString('utf8');
-      const matched = allowedLookup.get(reqPath) ?? allowedLookup.get(path.resolve(reqPath));
-      if (matched) {
-        console.log(`[boxide] FsMount OK: ${reqPath} -> ${matched}`);
-        return matched;
-      }
-      console.log(`[boxide] FsMount denied: ${reqPath}`);
-      throw new Refusal(StatusCode.NOT_FOUND, `mount root not exposed: ${reqPath}`);
+    exclude: values.exclude,
+    readOnlyPaths: values['read-only-path'],
+    resolveRoot: (requested, readOnly) => {
+      const resolved = resolveRoot(requested, readOnly);
+      console.log(`[boxide] FsMount OK -> ${resolved} (readOnly=${readOnly})`);
+      return resolved;
     },
     resumeMs: 10_000,
   },
-  implementation: { name: 'boxide-example', version: '0.1.1' },
+  implementation: { name: 'boxide-example-server', version: '0.1.0' },
 });
 
 const server = net.createServer((socket) => {
@@ -80,12 +77,14 @@ if (values.unix) {
   if (fs.existsSync(values.unix)) fs.unlinkSync(values.unix);
   server.listen(values.unix, () => {
     console.log(`[boxide] listening on unix:${values.unix}`);
+    console.log(`[boxide] capabilities: ${executorServer.capabilities.join(', ')}`);
     console.log(`[boxide] exposed roots: ${allowedRoots.join(', ')}`);
   });
 } else {
   const port = Number(values.port);
   server.listen(port, values.host, () => {
     console.log(`[boxide] listening on ${values.host}:${port}`);
+    console.log(`[boxide] capabilities: ${executorServer.capabilities.join(', ')}`);
     console.log(`[boxide] exposed roots: ${allowedRoots.join(', ')}`);
   });
 }

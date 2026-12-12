@@ -1,10 +1,8 @@
-// RBEP v1, the remote exec protocol: between a client that wants commands
-// run and files served, and a server (a sandbox) that runs them on its machine.
-// Spec: docs/ai/references/architecture/2026-11-27-rbep-protocol-spec.md.
+// RBEP v1 (Remote Boxide Exec Protocol): between a client that wants commands
+// run and files served, and a server (a host or sandbox) that runs them on its
+// machine.
+// Spec: docs/protocol-rbep.md.
 //
-// NOTICE: this package must not import `needy.v1`. It lives in this
-// repository until it is stable and then moves to its own; the device-agent
-// copy is kept in sync by hand against `RBEP_PROTOCOL_VERSION` below.
 // RBEP_PROTOCOL_VERSION = 1.0
 syntax = "proto3";
 
