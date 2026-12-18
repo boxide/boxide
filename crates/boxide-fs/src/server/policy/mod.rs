@@ -151,6 +151,22 @@ impl PathPolicy {
     self.matches_any(&self.read_only, rel_path)
   }
 
+  /// True when any `exclude` or `read_only` rule protects a path strictly
+  /// beneath `rel_path` such that renaming `rel_path` could bypass the rule.
+  pub fn has_protected_descendant(&self, rel_path: &str) -> bool {
+    self.has_excluded_descendant(rel_path) || self.has_read_only_descendant(rel_path)
+  }
+
+  /// True when an `exclude` rule protects a path strictly beneath `rel_path`.
+  pub(crate) fn has_excluded_descendant(&self, rel_path: &str) -> bool {
+    self.matches_ancestor(&self.exclude, rel_path)
+  }
+
+  /// True when a `read_only` rule protects a path strictly beneath `rel_path`.
+  pub(crate) fn has_read_only_descendant(&self, rel_path: &str) -> bool {
+    self.matches_ancestor(&self.read_only, rel_path)
+  }
+
   /// True when an absolute path (such as a resolved symlink target) matches
   /// an `exclude` rule.
   pub fn is_excluded_absolute(&self, abs_path: &Path) -> bool {
@@ -241,6 +257,26 @@ impl PathPolicy {
     for root in &self.roots {
       let abs = join_abs(root, rel);
       if rules.matches_abs(&abs) {
+        return true;
+      }
+    }
+    false
+  }
+
+  fn matches_ancestor(&self, rules: &CompiledRules, rel_path: &str) -> bool {
+    if rules.is_empty() {
+      return false;
+    }
+    let rel = rel_path.trim_matches('/');
+    if rel.is_empty() {
+      return true;
+    }
+    if rules.matches_rel_ancestor(rel) {
+      return true;
+    }
+    for root in &self.roots {
+      let abs = join_abs(root, rel);
+      if rules.matches_abs_ancestor(&abs) {
         return true;
       }
     }
@@ -355,5 +391,54 @@ mod tests {
 
     paths.remove_path("readonly/link_b.txt", false);
     assert!(paths.paths(42).is_none());
+  }
+
+  #[test]
+  fn has_protected_descendant_detects_anchored_rules_without_blocking_global_globs() {
+    let policy = PathPolicy::builder()
+      .root("/Users")
+      .exclude([
+        "/Users/alice/.ssh",
+        "Library/Caches",
+        "foo/*/bar",
+        "team/**/secret",
+        "**/.env.production",
+        "*.key",
+        ".git-secret",
+      ])
+      .read_only(["/Users/bob/readonly", "sub/locked"])
+      .build()
+      .unwrap();
+
+    // Absolute and multi-segment relative ancestors are flagged.
+    assert!(policy.has_protected_descendant("alice"));
+    assert!(policy.has_protected_descendant("bob"));
+    assert!(policy.has_protected_descendant("Library"));
+    assert!(policy.has_protected_descendant("alice/Library"));
+    assert!(policy.has_protected_descendant("foo"));
+    assert!(policy.has_protected_descendant("foo/any"));
+    assert!(policy.has_protected_descendant("team"));
+    assert!(policy.has_protected_descendant("team/nested/deep"));
+    assert!(policy.has_protected_descendant("sub"));
+    assert!(policy.has_protected_descendant("outer/sub"));
+
+    // Unrelated directories are NOT blocked by global single-segment globs.
+    assert!(!policy.has_protected_descendant("charlie"));
+    assert!(!policy.has_protected_descendant("alice_other"));
+    assert!(!policy.has_protected_descendant("alice/repo"));
+    assert!(!policy.has_protected_descendant("bob/work"));
+
+    // Case-insensitive and Windows drive rules work identically.
+    let ci_win = PathPolicy::builder()
+      .root(r"C:\Users")
+      .exclude([r"C:\Users\alice\.ssh", "corp/secrets"])
+      .read_only([r"C:\Users\bob\ro"])
+      .case_insensitive(true)
+      .build()
+      .unwrap();
+    assert!(ci_win.has_protected_descendant("ALICE"));
+    assert!(ci_win.has_protected_descendant("BOB"));
+    assert!(ci_win.has_protected_descendant("CORP"));
+    assert!(!ci_win.has_protected_descendant("CHARLIE"));
   }
 }

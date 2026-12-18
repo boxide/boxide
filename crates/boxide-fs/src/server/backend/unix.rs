@@ -301,6 +301,9 @@ impl UnixFs {
     let node = self.get_inode(req.ino)?;
 
     if let Some(mode) = req.mode {
+      if node.kind == v1::FsFileType::Symlink {
+        return Err(fs_err(errno::EOPNOTSUPP, "cannot chmod symlink"));
+      }
       let rc = if let Some(ref h) = handle {
         unsafe { libc::fchmod(h.fd.as_raw_fd(), (mode & 0o7777) as libc::mode_t) }
       } else if node.kind == v1::FsFileType::Directory {
@@ -311,7 +314,7 @@ impl UnixFs {
       } else {
         let (parent, name) = node_loc(&node)?;
         let pfd = self.ensure_dir_fd(parent)?;
-        unsafe { libc::fchmodat(pfd.as_raw_fd(), name.as_ptr(), (mode & 0o7777) as libc::mode_t, 0) }
+        unsafe { libc::fchmodat(pfd.as_raw_fd(), name.as_ptr(), (mode & 0o7777) as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW) }
       };
       if rc < 0 {
         return Err(io_to_fs_err(io::Error::last_os_error()));
@@ -531,11 +534,15 @@ impl UnixFs {
   pub(crate) fn release(&self, ino: u64, fh: u64, lock_owner: u64) -> Result<(), v1::FsError> {
     let removed = {
       let mut handles = self.handles.write().unwrap_or_else(|e| e.into_inner());
+      if handles.get(&fh).is_some_and(|h| h.ino != ino) {
+        return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+      }
       handles.remove(&fh)
     };
-    if lock_owner != 0 {
-      let all_released = self.locks.release_owner(ino, lock_owner);
-      if all_released && let Some(ref h) = removed {
+    if let Some(h) = removed {
+      let effective_owner = if lock_owner != 0 { lock_owner } else { fh };
+      let all_released = self.locks.release_owner(h.ino, effective_owner);
+      if all_released {
         let fl = libc::flock {
           l_type: libc::F_UNLCK as libc::c_short,
           l_whence: libc::SEEK_SET as libc::c_short,
@@ -787,6 +794,9 @@ impl UnixFs {
 
   pub(crate) fn getlock(&self, ino: u64, fh: u64, lock_owner: u64, range: v1::FsLockRange) -> Result<v1::FsLockRange, v1::FsError> {
     let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let effective_owner = if lock_owner != 0 { lock_owner } else { fh };
 
     // Check in-process multi-handle conflicts first (POSIX `fcntl` does not
@@ -807,10 +817,13 @@ impl UnixFs {
 
   pub(crate) fn setlock(&self, ino: u64, fh: u64, lock_owner: u64, range: v1::FsLockRange, sleep: bool) -> Result<(), v1::FsError> {
     let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let effective_owner = if lock_owner != 0 { lock_owner } else { fh };
     let fl = range_to_flock(&range)?;
 
-    self.locks.set_lock(ino, effective_owner, range)?;
+    let rollback = self.locks.set_lock_with_rollback(ino, effective_owner, range)?;
 
     // Mirror to OS `fcntl` for visibility to external host processes.
     let cmd = if sleep { libc::F_SETLKW } else { libc::F_SETLK };
@@ -818,15 +831,8 @@ impl UnixFs {
     if rc < 0 {
       let err = io::Error::last_os_error();
       // EBADF happens if the handle was opened read-only for a write lock;
-      // roll back the local entry and surface the OS error.
-      let _ = self.locks.set_lock(
-        ino,
-        effective_owner,
-        v1::FsLockRange {
-          kind: v1::FsLockType::Unlock as i32,
-          ..range
-        },
-      );
+      // restore the owner's prior lock state and surface the OS error.
+      self.locks.restore_owner(rollback);
       return Err(io_to_fs_err(err));
     }
     Ok(())

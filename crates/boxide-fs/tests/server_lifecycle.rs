@@ -562,3 +562,55 @@ async fn serve_mounts_and_handles_concurrent_requests() {
   drop(client);
   server.await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chmod_on_symlink_rejected_without_modifying_target() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let outside = tempfile::tempdir().unwrap();
+  let target_path = outside.path().join("target.txt");
+  std::fs::write(&target_path, b"outside").unwrap();
+  std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+  let workspace = tempfile::tempdir().unwrap();
+  std::os::unix::fs::symlink(&target_path, workspace.path().join("escape_link")).unwrap();
+
+  let fs = HostFs::builder(workspace.path()).build().unwrap();
+  let link_attr = match call(
+    &fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"escape_link".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry for symlink, got {other:?}"),
+  };
+  assert_eq!(link_attr.kind, v1::FsFileType::Symlink as i32);
+
+  expect_err(
+    call(
+      &fs,
+      v1::fs_request::Body::Setattr(v1::FsSetAttr {
+        ino: link_attr.ino,
+        fh: None,
+        mode: Some(0o600),
+        size: None,
+        atime_sec: None,
+        atime_nsec: None,
+        mtime_sec: None,
+        mtime_nsec: None,
+        uid: None,
+        gid: None,
+      }),
+    )
+    .await,
+    errno::EOPNOTSUPP,
+  );
+
+  let mode_after = std::fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
+  assert_eq!(mode_after, 0o644, "symlink target permissions must remain unchanged");
+}

@@ -313,6 +313,9 @@ impl LinuxFs {
     let node = self.get_inode(req.ino)?;
 
     if let Some(mode) = req.mode {
+      if node.kind == v1::FsFileType::Symlink {
+        return Err(fs_err(errno::EOPNOTSUPP, "cannot chmod symlink"));
+      }
       let rc = if let Some(ref h) = handle {
         unsafe { libc::fchmod(h.fd.as_raw_fd(), (mode & 0o7777) as libc::mode_t) }
       } else if node.kind == v1::FsFileType::Directory {
@@ -325,6 +328,10 @@ impl LinuxFs {
         let (parent, name) = node_loc(&node)?;
         let pfd = self.ensure_dir_fd(parent)?;
         let tmp = openat2_in_root(pfd.as_raw_fd(), &name, (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64, 0)?;
+        let st = fstat_fd(tmp.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+          return Err(fs_err(errno::EOPNOTSUPP, "cannot chmod symlink"));
+        }
         let proc_path = proc_fd_path(tmp.as_raw_fd());
         unsafe { libc::chmod(proc_path.as_ptr(), (mode & 0o7777) as libc::mode_t) }
       };
@@ -541,8 +548,11 @@ impl LinuxFs {
     Ok(())
   }
 
-  pub(crate) fn release(&self, _ino: u64, fh: u64, _lock_owner: u64) -> Result<(), v1::FsError> {
+  pub(crate) fn release(&self, ino: u64, fh: u64, _lock_owner: u64) -> Result<(), v1::FsError> {
     let mut handles = self.handles.write().unwrap_or_else(|e| e.into_inner());
+    if handles.get(&fh).is_some_and(|h| h.ino != ino) {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     handles.remove(&fh);
     Ok(())
   }
@@ -773,8 +783,11 @@ impl LinuxFs {
     }
   }
 
-  pub(crate) fn getlock(&self, _ino: u64, fh: u64, _lock_owner: u64, range: v1::FsLockRange) -> Result<v1::FsLockRange, v1::FsError> {
+  pub(crate) fn getlock(&self, ino: u64, fh: u64, _lock_owner: u64, range: v1::FsLockRange) -> Result<v1::FsLockRange, v1::FsError> {
     let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let mut fl = range_to_flock(&range)?;
     let rc = unsafe { libc::fcntl(handle.fd.as_raw_fd(), F_OFD_GETLK, &mut fl) };
     if rc < 0 {
@@ -783,8 +796,11 @@ impl LinuxFs {
     Ok(flock_to_range(&fl, &range))
   }
 
-  pub(crate) fn setlock(&self, _ino: u64, fh: u64, _lock_owner: u64, range: v1::FsLockRange, sleep: bool) -> Result<(), v1::FsError> {
+  pub(crate) fn setlock(&self, ino: u64, fh: u64, _lock_owner: u64, range: v1::FsLockRange, sleep: bool) -> Result<(), v1::FsError> {
     let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let fl = range_to_flock(&range)?;
     let cmd = if sleep { F_OFD_SETLKW } else { F_OFD_SETLK };
     let rc = unsafe { libc::fcntl(handle.fd.as_raw_fd(), cmd, &fl) };

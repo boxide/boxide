@@ -54,6 +54,19 @@ fn check_writable_paths(inner: &HostFsInner, paths: &[String]) -> Result<(), v1:
   Ok(())
 }
 
+fn check_no_protected_descendants(inner: &HostFsInner, paths: &[String]) -> Result<(), v1::FsError> {
+  let Some(pol) = &inner.policy else {
+    return Ok(());
+  };
+  if paths.iter().any(|rel| pol.has_excluded_descendant(rel)) {
+    return Err(fs_err(errno::EACCES, "cannot rename path with excluded descendants"));
+  }
+  if paths.iter().any(|rel| pol.has_read_only_descendant(rel)) {
+    return Err(fs_err(errno::EROFS, "cannot rename path with read-only descendants"));
+  }
+  Ok(())
+}
+
 fn record_self_echo_paths(inner: &HostFsInner, paths: &[String]) {
   for rel in paths {
     inner.self_echo.record(&inner.root_path, rel, inner.case_insensitive);
@@ -298,6 +311,8 @@ fn dispatch(inner: &HostFsInner, body: v1::fs_request::Body) -> Result<v1::fs_re
       let new_rels = child_paths_of(inner, r.new_parent, new_name.as_str());
       check_writable_paths(inner, &old_rels)?;
       check_writable_paths(inner, &new_rels)?;
+      check_no_protected_descendants(inner, &old_rels)?;
+      check_no_protected_descendants(inner, &new_rels)?;
       b.rename(r.parent, name, r.new_parent, new_name, r.flags)?;
       record_self_echo_paths(inner, &old_rels);
       record_self_echo_paths(inner, &new_rels);
@@ -345,7 +360,7 @@ fn dispatch(inner: &HostFsInner, body: v1::fs_request::Body) -> Result<v1::fs_re
       let new_name = FileName::parse_bytes(&r.new_name)?;
       let src_rels = paths_of(inner, r.ino);
       let dst_rels = child_paths_of(inner, r.new_parent, new_name.as_str());
-      check_accessible_paths(inner, &src_rels)?;
+      check_writable_paths(inner, &src_rels)?;
       check_writable_paths(inner, &dst_rels)?;
       let attr = b.link(r.ino, r.new_parent, new_name)?;
       record_self_echo_paths(inner, &dst_rels);

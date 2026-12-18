@@ -19,13 +19,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use boxide_proto::rbep::v1;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-  CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateHardLinkW, CreateSymbolicLinkW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+  CREATE_NEW, CreateDirectoryW, CreateHardLinkW, CreateSymbolicLinkW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
   FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
   FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
   FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
   FileEndOfFileInfo, FileRenameInfoEx, FlushFileBuffers, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, OPEN_ALWAYS, OPEN_EXISTING,
   ReadFile, RemoveDirectoryW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileInformationByHandle,
-  TRUNCATE_EXISTING,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -35,8 +34,8 @@ use crate::wire::{FileName, ROOT_INO, adjust_writeback_flags, errno, fs_err, io_
 
 use super::windows_ffi::{
   FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS, HandleData, InodeData, InodeStore, OwnedHandle,
-  final_path_or_fallback, last_win32_err, open_handle_attrs, open_win32, query_handle_id_and_attr, to_wide, unix_to_windows_ticks,
-  write_all_at,
+  final_path_or_fallback, last_win32_err, open_handle_attrs, open_win32, query_handle_id_and_attr, reject_reparse_point, to_wide,
+  truncate_handle, unix_to_windows_ticks, write_all_at,
 };
 
 pub(crate) struct WindowsFs {
@@ -105,10 +104,10 @@ impl WindowsFs {
     handles.get(&fh).cloned().ok_or_else(|| fs_err(errno::EBADF, format!("unknown file handle {fh}")))
   }
 
-  fn insert_handle(&self, handle: OwnedHandle) -> u64 {
+  fn insert_handle(&self, ino: u64, handle: OwnedHandle) -> u64 {
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
     let mut handles = self.handles.write().unwrap_or_else(|e| e.into_inner());
-    handles.insert(fh, Arc::new(HandleData { handle }));
+    handles.insert(fh, Arc::new(HandleData { ino, handle }));
     fh
   }
 
@@ -328,18 +327,13 @@ impl WindowsFs {
       linux_flags::O_RDWR => GENERIC_READ | GENERIC_WRITE,
       _ => GENERIC_READ,
     };
-    let disp = if (adjusted & linux_flags::O_TRUNC) != 0 {
-      TRUNCATE_EXISTING
-    } else {
-      OPEN_EXISTING
-    };
-    let extra = if node.kind == v1::FsFileType::Directory {
-      FILE_FLAG_BACKUP_SEMANTICS
-    } else {
-      FILE_ATTRIBUTE_NORMAL
-    };
-    let handle = open_win32(&path, access, disp, extra)?;
-    let fh = self.insert_handle(handle);
+    let extra = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let handle = open_win32(&path, access, OPEN_EXISTING, extra)?;
+    reject_reparse_point(&handle, false)?;
+    if (adjusted & linux_flags::O_TRUNC) != 0 {
+      truncate_handle(&handle, 0)?;
+    }
+    let fh = self.insert_handle(ino, handle);
     Ok((fh, adjusted))
   }
 
@@ -387,12 +381,16 @@ impl WindowsFs {
   }
 
   pub(crate) fn release(&self, ino: u64, fh: u64, lock_owner: u64) -> Result<(), v1::FsError> {
-    {
+    let removed = {
       let mut handles = self.handles.write().unwrap_or_else(|e| e.into_inner());
-      handles.remove(&fh);
-    }
-    if lock_owner != 0 {
-      self.locks.release_owner(ino, lock_owner);
+      if handles.get(&fh).is_some_and(|h| h.ino != ino) {
+        return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+      }
+      handles.remove(&fh)
+    };
+    if let Some(h) = removed {
+      let effective_owner = if lock_owner != 0 { lock_owner } else { fh };
+      self.locks.release_owner(h.ino, effective_owner);
     }
     Ok(())
   }
@@ -414,20 +412,29 @@ impl WindowsFs {
     };
     let disp = if (adjusted & linux_flags::O_EXCL) != 0 {
       CREATE_NEW
-    } else if (adjusted & linux_flags::O_TRUNC) != 0 {
-      CREATE_ALWAYS
     } else {
       OPEN_ALWAYS
     };
-    let handle = open_win32(&path, access, disp, FILE_ATTRIBUTE_NORMAL)?;
+    let handle = open_win32(&path, access, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)?;
+    reject_reparse_point(&handle, true)?;
+    if (adjusted & linux_flags::O_TRUNC) != 0 {
+      truncate_handle(&handle, 0)?;
+    }
     let attr = self.pin_path(&path)?;
-    let fh = self.insert_handle(handle);
+    let fh = self.insert_handle(attr.ino, handle);
     Ok((attr, fh, adjusted))
   }
 
   pub(crate) fn create_and_write(&self, parent: u64, name: FileName<'_>, _mode: u32, data: &[u8]) -> Result<v1::FsAttr, v1::FsError> {
     let path = self.child_path(parent, name)?;
-    let handle = open_win32(&path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL)?;
+    let handle = open_win32(
+      &path,
+      GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+      OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    reject_reparse_point(&handle, true)?;
+    truncate_handle(&handle, 0)?;
     write_all_at(&handle, data, 0)?;
     drop(handle);
     self.pin_path(&path)
@@ -622,13 +629,19 @@ impl WindowsFs {
   }
 
   pub(crate) fn getlock(&self, ino: u64, fh: u64, lock_owner: u64, range: v1::FsLockRange) -> Result<v1::FsLockRange, v1::FsError> {
-    let _ = self.get_handle(fh)?;
+    let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let owner = if lock_owner != 0 { lock_owner } else { fh };
     self.locks.get_lock(ino, owner, range)
   }
 
   pub(crate) fn setlock(&self, ino: u64, fh: u64, lock_owner: u64, range: v1::FsLockRange, _sleep: bool) -> Result<(), v1::FsError> {
-    let _ = self.get_handle(fh)?;
+    let handle = self.get_handle(fh)?;
+    if handle.ino != ino {
+      return Err(fs_err(errno::EBADF, format!("file handle {fh} does not belong to inode {ino}")));
+    }
     let owner = if lock_owner != 0 { lock_owner } else { fh };
     self.locks.set_lock(ino, owner, range)
   }

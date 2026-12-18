@@ -6,23 +6,33 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::wire::errno;
 
-/// Compiled absolute and relative glob sets for fast O(path) matching.
+/// Compiled absolute and relative glob sets for fast O(path) matching, plus
+/// ancestor-prefix sets used to block directory renames that would move
+/// protected descendants out from under an anchored rule.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledRules {
   abs_set: GlobSet,
   abs_match_all: bool,
   has_abs: bool,
+  abs_ancestor_set: GlobSet,
+  has_abs_ancestor: bool,
   rel_set: GlobSet,
   has_rel: bool,
+  rel_ancestor_set: GlobSet,
+  has_rel_ancestor: bool,
 }
 
 impl CompiledRules {
   pub(super) fn compile(rules: &[String], case_insensitive: bool) -> crate::Result<Self> {
     let mut abs_builder = GlobSetBuilder::new();
+    let mut abs_ancestor_builder = GlobSetBuilder::new();
     let mut rel_builder = GlobSetBuilder::new();
+    let mut rel_ancestor_builder = GlobSetBuilder::new();
     let mut abs_match_all = false;
     let mut has_abs = false;
+    let mut has_abs_ancestor = false;
     let mut has_rel = false;
+    let mut has_rel_ancestor = false;
 
     for raw in rules {
       let dir_only = raw.ends_with('/');
@@ -35,6 +45,20 @@ impl CompiledRules {
         }
         add_glob(&mut abs_builder, trimmed, case_insensitive)?;
         add_glob(&mut abs_builder, &format!("{trimmed}/**"), case_insensitive)?;
+
+        let (prefix, rest) = if trimmed.starts_with("//") {
+          ("//", trimmed.trim_start_matches('/'))
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+          ("/", rest)
+        } else {
+          ("", trimmed)
+        };
+        let segs = split_top_level_segments(rest);
+        for depth in 1..segs.len() {
+          let ancestor = format!("{prefix}{}", segs[..depth].join("/"));
+          add_glob(&mut abs_ancestor_builder, &ancestor, case_insensitive)?;
+          has_abs_ancestor = true;
+        }
       } else {
         let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
@@ -53,20 +77,45 @@ impl CompiledRules {
             add_glob(&mut rel_builder, &format!("**/{trimmed}/**"), case_insensitive)?;
           }
         }
+
+        let mut stripped = trimmed;
+        while let Some(rest) = stripped.strip_prefix("**/") {
+          stripped = rest;
+        }
+        let segs = split_top_level_segments(stripped);
+        // Single-segment relative rules (e.g. `.ssh`, `*.key`, `**/.env`) match
+        // at any directory depth regardless of ancestor renames. Only
+        // multi-segment relative rules can be bypassed by renaming an ancestor
+        // that matches a proper prefix of the rule.
+        for depth in 1..segs.len() {
+          let ancestor = format!("**/{}", segs[..depth].join("/"));
+          add_glob(&mut rel_ancestor_builder, &ancestor, case_insensitive)?;
+          has_rel_ancestor = true;
+        }
       }
     }
 
     let abs_set =
       abs_builder.build().map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile absolute policy globs: {err}")))?;
+    let abs_ancestor_set = abs_ancestor_builder
+      .build()
+      .map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile absolute policy ancestor globs: {err}")))?;
     let rel_set =
       rel_builder.build().map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile relative policy globs: {err}")))?;
+    let rel_ancestor_set = rel_ancestor_builder
+      .build()
+      .map_err(|err| crate::Error::backend(errno::EINVAL, format!("failed to compile relative policy ancestor globs: {err}")))?;
 
     Ok(Self {
       abs_set,
       abs_match_all,
       has_abs,
+      abs_ancestor_set,
+      has_abs_ancestor,
       rel_set,
       has_rel,
+      rel_ancestor_set,
+      has_rel_ancestor,
     })
   }
 
@@ -84,12 +133,66 @@ impl CompiledRules {
     self.abs_set.is_match(abs)
   }
 
+  pub(super) fn matches_abs_ancestor(&self, abs: &str) -> bool {
+    if self.abs_match_all {
+      return true;
+    }
+    if !self.has_abs_ancestor {
+      return false;
+    }
+    self.abs_ancestor_set.is_match(abs)
+  }
+
   pub(super) fn matches_rel(&self, rel: &str) -> bool {
     if !self.has_rel || rel.is_empty() {
       return false;
     }
     self.rel_set.is_match(rel)
   }
+
+  pub(super) fn matches_rel_ancestor(&self, rel: &str) -> bool {
+    if !self.has_rel_ancestor || rel.is_empty() {
+      return false;
+    }
+    self.rel_ancestor_set.is_match(rel)
+  }
+}
+
+/// Split `pattern` on `/` characters outside `{...}` and `[...]`, dropping
+/// empty segments.
+fn split_top_level_segments(pattern: &str) -> Vec<&str> {
+  let mut segments = Vec::new();
+  let mut start = 0usize;
+  let mut brace_depth = 0usize;
+  let mut in_bracket = false;
+  let mut escaped = false;
+
+  for (idx, ch) in pattern.char_indices() {
+    if escaped {
+      escaped = false;
+      continue;
+    }
+    match ch {
+      '\\' => escaped = true,
+      '[' if !in_bracket => in_bracket = true,
+      ']' if in_bracket => in_bracket = false,
+      '{' if !in_bracket => brace_depth += 1,
+      '}' if !in_bracket => brace_depth = brace_depth.saturating_sub(1),
+      '/' if !in_bracket && brace_depth == 0 => {
+        let seg = &pattern[start..idx];
+        if !seg.is_empty() {
+          segments.push(seg);
+        }
+        start = idx + 1;
+      }
+      _ => {}
+    }
+  }
+  let tail = &pattern[start..];
+  if !tail.is_empty() {
+    segments.push(tail);
+  }
+  segments
 }
 
 fn add_glob(builder: &mut GlobSetBuilder, pattern: &str, case_insensitive: bool) -> crate::Result<()> {
