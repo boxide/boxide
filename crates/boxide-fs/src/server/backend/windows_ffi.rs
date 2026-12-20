@@ -11,14 +11,14 @@ use std::sync::{Arc, Mutex};
 use boxide_proto::rbep::v1;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-  CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-  FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-  FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
-  GetFinalPathNameByHandleW, OPEN_EXISTING, WriteFile,
+  CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
+  FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+  FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileEndOfFileInfo, FileIdInfo, FileStandardInfo,
+  GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, SetFileInformationByHandle, WriteFile,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-use crate::wire::{fs_err, win32_to_linux_errno};
+use crate::wire::{errno, fs_err, win32_to_linux_errno};
 
 pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -94,6 +94,7 @@ pub(super) struct InodeStore {
 }
 
 pub(super) struct HandleData {
+  pub(super) ino: u64,
   pub(super) handle: OwnedHandle,
 }
 
@@ -121,6 +122,51 @@ pub(super) fn open_handle_attrs(path: &Path, nofollow: bool) -> Result<OwnedHand
     flags |= FILE_FLAG_OPEN_REPARSE_POINT;
   }
   open_win32(path, FILE_READ_ATTRIBUTES, OPEN_EXISTING, flags)
+}
+
+/// Verify an opened handle (obtained with `FILE_FLAG_OPEN_REPARSE_POINT`) is
+/// not a symlink/junction reparse point, returning `ELOOP` if it is. When
+/// `reject_dir` is true, also reject plain directories with `EISDIR`.
+pub(super) fn reject_reparse_point(handle: &OwnedHandle, reject_dir: bool) -> Result<(), v1::FsError> {
+  let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+  let ok = unsafe {
+    GetFileInformationByHandleEx(
+      handle.raw(),
+      FileBasicInfo,
+      (&mut basic as *mut FILE_BASIC_INFO).cast(),
+      std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+    )
+  };
+  if ok == 0 {
+    return Err(last_win32_err());
+  }
+  if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    return Err(fs_err(errno::ELOOP, "cannot open symlink or reparse point directly"));
+  }
+  if reject_dir && (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+    return Err(fs_err(errno::EISDIR, "is a directory"));
+  }
+  Ok(())
+}
+
+/// Set the end-of-file size of an already-verified handle via
+/// `SetFileInformationByHandle(FileEndOfFileInfo)`.
+pub(super) fn truncate_handle(handle: &OwnedHandle, size: u64) -> Result<(), v1::FsError> {
+  let info = FILE_END_OF_FILE_INFO {
+    EndOfFile: size as i64,
+  };
+  let ok = unsafe {
+    SetFileInformationByHandle(
+      handle.raw(),
+      FileEndOfFileInfo,
+      (&info as *const FILE_END_OF_FILE_INFO).cast(),
+      std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+    )
+  };
+  if ok == 0 {
+    return Err(last_win32_err());
+  }
+  Ok(())
 }
 
 pub(super) fn query_handle_id_and_attr(handle: &OwnedHandle, ino: u64) -> Result<(FileIdKey, v1::FsAttr), v1::FsError> {

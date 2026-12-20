@@ -249,3 +249,87 @@ async fn windows_posix_unlink_rename_case_aliasing_invalid_names_binary_and_advi
   )
   .await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_open_create_and_create_and_write_reject_symlinks() {
+  let outside = tempfile::tempdir().unwrap();
+  let secret_path = outside.path().join("outside_secret.txt");
+  std::fs::write(&secret_path, b"precious").unwrap();
+
+  let workspace = tempfile::tempdir().unwrap();
+  let link_path = workspace.path().join("escape_link.txt");
+  if let Err(err) = std::os::windows::fs::symlink_file(&secret_path, &link_path) {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+      return;
+    }
+    panic!("failed to create test symlink: {err}");
+  }
+
+  let fs = HostFs::builder(workspace.path()).build().unwrap();
+
+  // 1. `Create` with O_TRUNC on an existing symlink must fail with ELOOP without truncating target.
+  expect_err(
+    call(
+      &fs,
+      v1::fs_request::Body::Create(v1::FsCreate {
+        parent: ROOT_INO,
+        name: b"escape_link.txt".to_vec(),
+        mode: 0o644,
+        flags: linux_flags::O_RDWR | linux_flags::O_TRUNC,
+        writeback: false,
+      }),
+    )
+    .await,
+    errno::ELOOP,
+  );
+  assert_eq!(std::fs::read(&secret_path).unwrap(), b"precious");
+
+  // 2. `CreateAndWrite` on an existing symlink must fail with ELOOP without modifying target.
+  expect_err(
+    call(
+      &fs,
+      v1::fs_request::Body::CreateAndWrite(v1::FsCreateAndWrite {
+        parent: ROOT_INO,
+        name: b"escape_link.txt".to_vec(),
+        mode: 0o644,
+        data: b"pwned".to_vec(),
+      }),
+    )
+    .await,
+    errno::ELOOP,
+  );
+  assert_eq!(std::fs::read(&secret_path).unwrap(), b"precious");
+
+  // 3. Regular file replaced on disk by a symlink before `Open(..., O_TRUNC)` must fail with ELOOP.
+  let victim_path = workspace.path().join("victim.txt");
+  std::fs::write(&victim_path, b"original").unwrap();
+  let victim = match call(
+    &fs,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"victim.txt".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry for victim.txt, got {other:?}"),
+  };
+  std::fs::remove_file(&victim_path).unwrap();
+  std::os::windows::fs::symlink_file(&secret_path, &victim_path).unwrap();
+
+  expect_err(
+    call(
+      &fs,
+      v1::fs_request::Body::Open(v1::FsOpen {
+        ino: victim.ino,
+        flags: linux_flags::O_RDWR | linux_flags::O_TRUNC,
+        writeback: false,
+      }),
+    )
+    .await,
+    errno::ELOOP,
+  );
+  assert_eq!(std::fs::read(&secret_path).unwrap(), b"precious");
+}

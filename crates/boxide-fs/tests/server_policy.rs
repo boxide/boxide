@@ -393,3 +393,246 @@ fn resolve_relative_rejects_absolute_path_across_multi_root_confinement() {
   let err = host_fs.resolve_relative(&other_file).unwrap_err();
   assert!(matches!(err, RootPolicyError::EscapesRoot { .. }));
 }
+
+#[tokio::test]
+async fn policy_blocks_ancestor_directory_rename_bypass() {
+  let tmp = TempDir::new().unwrap();
+  fs::create_dir_all(tmp.path().join("alice/.ssh")).unwrap();
+  fs::write(tmp.path().join("alice/.ssh/id_ed25519"), b"secret-key").unwrap();
+  fs::create_dir_all(tmp.path().join("rel_excl/secret")).unwrap();
+  fs::write(tmp.path().join("rel_excl/secret/token.txt"), b"tok").unwrap();
+  fs::create_dir_all(tmp.path().join("bob/readonly")).unwrap();
+  fs::write(tmp.path().join("bob/readonly/config.toml"), b"locked").unwrap();
+  fs::create_dir_all(tmp.path().join("rel_ro/locked")).unwrap();
+  fs::write(tmp.path().join("rel_ro/locked/data.txt"), b"immutable").unwrap();
+  fs::create_dir_all(tmp.path().join("work/sub")).unwrap();
+  fs::write(tmp.path().join("work/sub/ok.txt"), b"ok").unwrap();
+  fs::write(tmp.path().join("work/.env.production"), b"ENV_SECRET=1").unwrap();
+  fs::create_dir_all(tmp.path().join("other")).unwrap();
+
+  let policy = PathPolicy::builder()
+    .root(tmp.path())
+    .exclude([
+      tmp.path().join("alice/.ssh").to_string_lossy().into_owned(),
+      "rel_excl/secret".into(),
+      "**/.env.production".into(),
+      ".git-secret".into(),
+    ])
+    .read_only([
+      tmp.path().join("bob/readonly").to_string_lossy().into_owned(),
+      "rel_ro/locked".into(),
+    ])
+    .build()
+    .unwrap();
+  let fs_srv = HostFs::builder(tmp.path()).policy(policy).build().unwrap();
+
+  // Renaming an ancestor of an absolute or multi-segment relative excluded path is blocked.
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"alice".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"alice_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    errno::EACCES,
+  );
+  assert!(!tmp.path().join("alice_moved").exists());
+
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"rel_excl".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"rel_excl_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    errno::EACCES,
+  );
+  assert!(!tmp.path().join("rel_excl_moved").exists());
+
+  // Renaming an ancestor of an absolute or multi-segment relative read-only path is blocked.
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"bob".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"bob_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    errno::EROFS,
+  );
+  assert!(!tmp.path().join("bob_moved").exists());
+
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"rel_ro".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"rel_ro_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    errno::EROFS,
+  );
+  assert!(!tmp.path().join("rel_ro_moved").exists());
+
+  // RENAME_EXCHANGE with protected descendant on the destination side is also blocked.
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
+  {
+    expect_err(
+      call(
+        &fs_srv,
+        v1::fs_request::Body::Rename(v1::FsRename {
+          parent: ROOT_INO,
+          name: b"other".to_vec(),
+          new_parent: ROOT_INO,
+          new_name: b"alice".to_vec(),
+          flags: linux_flags::RENAME_EXCHANGE,
+        }),
+      )
+      .await,
+      errno::EACCES,
+    );
+    expect_err(
+      call(
+        &fs_srv,
+        v1::fs_request::Body::Rename(v1::FsRename {
+          parent: ROOT_INO,
+          name: b"other".to_vec(),
+          new_parent: ROOT_INO,
+          new_name: b"bob".to_vec(),
+          flags: linux_flags::RENAME_EXCHANGE,
+        }),
+      )
+      .await,
+      errno::EROFS,
+    );
+  }
+
+  // Legitimate rename of an unrelated directory still succeeds even when global
+  // basename/recursive globs (`**/.env.production`, `.git-secret`) are active,
+  // and the global glob continues to hide `.env.production` at the new path.
+  assert!(matches!(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"work".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"work_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    v1::fs_response::Body::Ok(_)
+  ));
+  let work_moved = match call(
+    &fs_srv,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"work_moved".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry for work_moved, got {other:?}"),
+  };
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Lookup(v1::FsLookup {
+        parent: work_moved.ino,
+        name: b".env.production".to_vec(),
+      }),
+    )
+    .await,
+    errno::ENOENT,
+  );
+
+  // Case-insensitive policy also blocks mixed-case ancestor renames.
+  let ci_dir = TempDir::new().unwrap();
+  fs::create_dir_all(ci_dir.path().join("ALICE/.ssh")).unwrap();
+  let ci_policy = PathPolicy::builder().exclude(["alice/.ssh"]).case_insensitive(true).build().unwrap();
+  let ci_fs = HostFs::builder(ci_dir.path()).policy(ci_policy).build().unwrap();
+  expect_err(
+    call(
+      &ci_fs,
+      v1::fs_request::Body::Rename(v1::FsRename {
+        parent: ROOT_INO,
+        name: b"ALICE".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"alice_moved".to_vec(),
+        flags: 0,
+      }),
+    )
+    .await,
+    errno::EACCES,
+  );
+  assert!(!ci_dir.path().join("alice_moved").exists());
+}
+
+#[tokio::test]
+async fn policy_blocks_hardlink_from_read_only_file() {
+  let tmp = TempDir::new().unwrap();
+  fs::create_dir_all(tmp.path().join("ro")).unwrap();
+  fs::write(tmp.path().join("ro/secret.txt"), b"immutable").unwrap();
+
+  let policy = PathPolicy::builder().read_only(["ro"]).build().unwrap();
+  let fs_srv = HostFs::builder(tmp.path()).policy(policy).build().unwrap();
+
+  let ro_dir = match call(
+    &fs_srv,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: b"ro".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry for ro, got {other:?}"),
+  };
+  let ro_file = match call(
+    &fs_srv,
+    v1::fs_request::Body::Lookup(v1::FsLookup {
+      parent: ro_dir.ino,
+      name: b"secret.txt".to_vec(),
+    }),
+  )
+  .await
+  {
+    v1::fs_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry for ro/secret.txt, got {other:?}"),
+  };
+
+  expect_err(
+    call(
+      &fs_srv,
+      v1::fs_request::Body::Link(v1::FsLink {
+        ino: ro_file.ino,
+        new_parent: ROOT_INO,
+        new_name: b"mutable_alias.txt".to_vec(),
+      }),
+    )
+    .await,
+    errno::EROFS,
+  );
+  assert!(!tmp.path().join("mutable_alias.txt").exists());
+}
